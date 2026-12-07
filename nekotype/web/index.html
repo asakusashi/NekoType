@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>野猫修字台（NekoType）— 咲良田的野猫汉化组制作</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">猫</span>
+        <div>
+          <div class="brand-title">野猫修字台 <small>NekoType</small></div>
+          <div class="brand-sub">咲良田的野猫汉化组制作 · 竖排修复 · 日式标点 · 连字 · 拼字</div>
+        </div>
+      </div>
+
+      <div class="topbar-font" id="topbar-font-info">
+        <span class="pill pill-muted">未载入字体</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-primary" id="btn-open-font">载入 TTF</button>
+        <button class="btn" id="btn-sys-fonts">系统字体</button>
+        <button class="btn" id="btn-import-recipe" disabled>导入配方</button>
+        <div class="rule-switch" id="rule-switch" hidden>
+          <span class="label-inline">规则</span>
+          <div class="seg-group">
+            <button class="seg-btn" data-profile="standard">标准</button>
+            <button class="seg-btn" data-profile="handwriting">手写(宽松)</button>
+          </div>
+          <label class="tol-box" title="偏差容差（以 1000 UPEM 为基准）">
+            容差
+            <input type="number" id="input-tolerance" min="0" max="250" step="5" value="20" />
+            <span>u</span>
+          </label>
+        </div>
+        <div class="ruler-pill" id="ruler-pill" hidden>
+          <span id="ruler-name" title="当前标尺字体">标尺：神龙明宋</span>
+          <button class="btn-link" id="btn-change-ruler">换标尺</button>
+          <button class="btn-link" id="btn-reset-ruler">默认</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 配方重放冲突提示条 -->
+    <div class="conflict-banner" id="conflict-banner" hidden>
+      <div class="conflict-head">
+        <strong>配方重放冲突提醒</strong>
+        <button class="btn-link" id="btn-dismiss-conflicts">收起</button>
+      </div>
+      <ul id="conflict-list"></ul>
+    </div>
+
+    <!-- 主导航 -->
+    <nav class="tabbar" id="tabbar" hidden>
+      <button class="tab-btn active" data-tab="audit">体检报告 <span class="badge" id="badge-audit"></span></button>
+      <button class="tab-btn" data-tab="preview">竖排预览 &amp; 度量</button>
+      <button class="tab-btn" data-tab="punctuation">标点九宫格</button>
+      <button class="tab-btn" data-tab="ligatures">连字 dlig</button>
+      <button class="tab-btn" data-tab="stitcher">拼字补字 <span class="badge" id="badge-stitches"></span></button>
+      <button class="tab-btn" data-tab="export">导出 &amp; 配方</button>
+      <div class="tabbar-right">
+        <span class="busy-indicator" id="busy-indicator" hidden>处理中…</span>
+      </div>
+    </nav>
+
+    <!-- 欢迎页（未载入字体） -->
+    <main class="welcome-wrap" id="welcome-view">
+      <div class="welcome-card" id="drop-zone">
+        <div class="welcome-icon">字</div>
+        <h1>打开一款需要整修的汉化字体</h1>
+        <p class="welcome-desc">
+          自动诊断竖排度量、接入已有 <code>vert</code> 竖排形、按神龙标尺校正日式标点、生成 <code>！？</code> 连字与缺字偏旁拼合，最后导出改名新版本 TTF（避开 PS 缓存）与可重放 JSON 配方。
+        </p>
+        <div class="welcome-btns">
+          <button class="btn btn-primary btn-lg" id="btn-welcome-open">选择本地 .ttf 字体文件</button>
+          <button class="btn btn-lg" id="btn-welcome-sys">从本机已装字体中挑选</button>
+        </div>
+        <p class="welcome-hint">支持把 <code>.ttf</code> 文件直接拖进此窗口（仅支持 TrueType 轮廓，全部本地离线处理）</p>
+      </div>
+    </main>
+
+    <!-- 主工作区 -->
+    <main class="workspace" id="workspace-view" hidden>
+      <!-- 1. 体检报告 -->
+      <section class="tab-pane active" id="pane-audit">
+        <div class="pane-header">
+          <div>
+            <h2>字体体检报告</h2>
+            <p class="muted" id="audit-style-reason">载入后自动检测标准/手写风格并给出建议。</p>
+          </div>
+          <div class="pane-actions">
+            <div class="counts-compare" id="audit-counts-compare"></div>
+            <button class="btn btn-primary" id="btn-fix-all">按当前规则全部修复</button>
+          </div>
+        </div>
+
+        <div class="audit-list" id="audit-list"></div>
+
+        <div class="card mt-16">
+          <div class="card-head">
+            <h3>汉化常用字缺字统计</h3>
+            <span class="muted">缺字可直接送入「拼字补字」队列逐个补齐</span>
+          </div>
+          <div class="missing-sets-grid" id="missing-sets-grid"></div>
+        </div>
+      </section>
+
+      <!-- 2. 竖排预览 & 度量 -->
+      <section class="tab-pane" id="pane-preview">
+        <div class="split-layout">
+          <aside class="side-panel">
+            <div class="panel-group">
+              <h4>排版与显示</h4>
+              <div class="seg-group full-width mb-8" id="preview-dir-group">
+                <button class="seg-btn active" data-dir="ttb">竖排（日漫）</button>
+                <button class="seg-btn" data-dir="ltr">横排</button>
+              </div>
+              <label class="chk-row"><input type="checkbox" id="chk-show-boxes" checked /> 显示全角字身框</label>
+              <label class="chk-row"><input type="checkbox" id="chk-show-guides" checked /> 显示竖排中线 / 基线</label>
+              <div class="slider-row mt-8">
+                <span>预览缩放 <strong id="lbl-preview-zoom">100%</strong></span>
+                <input type="range" id="rng-preview-zoom" min="50" max="180" step="10" value="100" />
+              </div>
+            </div>
+
+            <div class="panel-group">
+              <h4>OpenType 特性预览</h4>
+              <label class="chk-row"><input type="checkbox" id="feat-vert" checked /> <code>vert</code> 竖排标点替换</label>
+              <label class="chk-row"><input type="checkbox" id="feat-dlig" checked /> <code>dlig</code> 自由连字（！？ / 〜〜）</label>
+              <label class="chk-row"><input type="checkbox" id="feat-ss01" /> <code>ss01</code> 斜感叹号替代</label>
+              <label class="chk-row"><input type="checkbox" id="feat-vpal" checked /> <code>vpal</code> 竖排比例收紧</label>
+              <label class="chk-row"><input type="checkbox" id="feat-vkrn" checked /> <code>vkrn</code> 连续标点紧排</label>
+            </div>
+
+            <div class="panel-group">
+              <h4>竖排度量修复（模块 1）</h4>
+              <label class="chk-row"><input type="checkbox" id="vm-enabled" /> 启用竖排度量修复</label>
+              <label class="chk-row"><input type="checkbox" id="vm-fix-tsb" /> 统一竖排中线 / 顶部边距 (tsb)</label>
+              <div class="sub-field">
+                <span>中线基准</span>
+                <select id="vm-baseline-mode">
+                  <option value="standard_em">标准字身框 (-120~880)</option>
+                  <option value="mean_ink">常用汉字平均墨迹中线</option>
+                </select>
+              </div>
+              <label class="chk-row"><input type="checkbox" id="vm-fix-vhea" /> 修正 <code>vhea</code> 下降值正负号</label>
+              <label class="chk-row"><input type="checkbox" id="vm-fix-blank" /> 修复空白字/全角空格竖排宽度</label>
+              <label class="chk-row"><input type="checkbox" id="vm-fix-linegap" /> 横排行距归零（修正过大 lineGap）</label>
+
+              <div class="divider"></div>
+              <label class="chk-row"><input type="checkbox" id="vm-vpal-enabled" /> 启用竖排松紧 <code>vpal</code></label>
+              <div class="slider-row">
+                <span>收紧幅度 <strong id="lbl-vpal-strength">0%</strong></span>
+                <input type="range" id="vm-vpal-strength" min="0" max="100" step="5" value="0" />
+              </div>
+
+              <label class="chk-row mt-8"><input type="checkbox" id="vm-squeeze-enabled" /> 连续标点收紧 (<code>vhal/vkrn</code>)</label>
+              <div class="slider-row">
+                <span>标点收紧 <strong id="lbl-squeeze-strength">70%</strong></span>
+                <input type="range" id="vm-squeeze-strength" min="0" max="100" step="5" value="70" />
+              </div>
+            </div>
+          </aside>
+
+          <div class="preview-main">
+            <div class="preview-toolbar">
+              <textarea id="preview-text" rows="3" placeholder="在这里粘贴漫画台词，实时查看修复前后对比…">「你好呀！？」
+一二三……
+真的嗎——
+〜〜「欸？！」</textarea>
+              <div class="preview-preset-btns">
+                <button class="btn btn-sm" data-sample="「你好呀！？」&#10;一二三……&#10;真的吗——&#10;〜〜「欸？！」">默认测试</button>
+                <button class="btn btn-sm" data-sample="「什么！？」『真的吗！！』&#10;（不可能……）——啊啊啊！！！&#10;っぁぃぅぇぉー〜〜">标点+连字全测</button>
+                <button class="btn btn-sm" id="btn-insert-stitched">加入已拼字</button>
+              </div>
+            </div>
+
+            <div class="preview-meta-bar" id="preview-meta-bar"></div>
+
+            <div class="compare-stage">
+              <div class="compare-col">
+                <div class="compare-title"><span>原字体</span><small id="orig-glyph-count"></small></div>
+                <div class="svg-viewport" id="svg-wrap-orig"></div>
+              </div>
+              <div class="compare-col">
+                <div class="compare-title"><span>整修后</span><small id="mod-glyph-count"></small></div>
+                <div class="svg-viewport" id="svg-wrap-mod"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 标点九宫格 -->
+      <section class="tab-pane" id="pane-punctuation">
+        <div class="pane-header">
+          <div>
+            <h2>日式标点位置与 <code>vert</code> 接线</h2>
+            <p class="muted">浅灰虚线为原位置，墨色为整修后位置，红点为标尺参考中心。直接点选九宫格切换位置，无需输入数值。</p>
+          </div>
+          <div class="pane-actions">
+            <div class="seg-group" id="punct-mode-group">
+              <button class="seg-btn active" data-mode="v">竖排标点</button>
+              <button class="seg-btn" data-mode="h">横排标点</button>
+            </div>
+            <div class="seg-group" id="punct-filter-group">
+              <button class="seg-btn active" data-filter="all">全部</button>
+              <button class="seg-btn" data-filter="diff">仅看偏离/待修</button>
+            </div>
+            <button class="btn btn-sm" id="btn-clear-punct-overrides">重置当前手动项</button>
+          </div>
+        </div>
+
+        <div class="punct-switches card">
+          <label class="chk-row"><input type="checkbox" id="p-enabled" /> 启用标点整修</label>
+          <label class="chk-row"><input type="checkbox" id="p-fix-h" /> 校正横排标点</label>
+          <label class="chk-row"><input type="checkbox" id="p-fix-v" /> 校正竖排标点</label>
+          <label class="chk-row"><input type="checkbox" id="p-wire-vert" /> 接入已有竖排形</label>
+          <label class="chk-row"><input type="checkbox" id="p-gen-vert" /> 旋转/平移生成缺失竖排形</label>
+          <label class="chk-row"><input type="checkbox" id="p-quotes" /> “ ” ‘ ’ 转日式 〝 〟</label>
+          <label class="chk-row"><input type="checkbox" id="p-small-kana" /> 小假名竖排微右上移</label>
+          <label class="chk-row"><input type="checkbox" id="p-rotate-colon" /> 竖排旋转 ：；</label>
+        </div>
+
+        <div class="punct-grid" id="punct-grid"></div>
+      </section>
+
+      <!-- 4. 连字 dlig -->
+      <section class="tab-pane" id="pane-ligatures">
+        <div class="pane-header">
+          <div>
+            <h2>自由连字 <code>dlig</code> 与替代集 <code>ss01</code></h2>
+            <p class="muted">勾选需要的感叹号/问号组合与特殊连字；Photoshop 中需在「字符」面板 → OpenType 勾选「自由连字」生效。</p>
+          </div>
+        </div>
+
+        <div class="lig-controls card">
+          <div class="lig-ctrl-row">
+            <label class="chk-row"><input type="checkbox" id="l-enabled" /> 启用连字总开关</label>
+            <label class="chk-row"><input type="checkbox" id="l-exclaim-enabled" /> 生成 ！？ 并排组合</label>
+            <label class="chk-row"><input type="checkbox" id="l-comp-stroke" /> 标准笔画粗细补偿</label>
+            <div class="slider-inline">
+              <span>补偿 <strong id="lbl-comp-factor">35%</strong></span>
+              <input type="range" id="l-comp-factor" min="0" max="100" step="5" value="35" />
+            </div>
+            <div class="slider-inline">
+              <span>手写随机度 <strong id="lbl-jitter">0%</strong></span>
+              <input type="range" id="l-jitter" min="0" max="100" step="5" value="0" />
+            </div>
+          </div>
+          <div class="lig-ctrl-row mt-8">
+            <label class="chk-row"><input type="checkbox" id="l-ss01" /> 启用斜感叹号替代集 (<code>ss01</code>)</label>
+            <div class="slider-inline">
+              <span>倾斜角 <strong id="lbl-ss01-deg">11°</strong></span>
+              <input type="range" id="l-ss01-deg" min="-25" max="25" step="1" value="11" />
+            </div>
+            <div id="ss01-preview-chip" class="ss01-chip"></div>
+          </div>
+        </div>
+
+        <h3 class="section-title">！？ 并排组合（按长到短自动匹配）</h3>
+        <div class="lig-grid" id="lig-exclaim-grid"></div>
+
+        <h3 class="section-title mt-16">长波浪 / 长破折号 / 6 点省略号</h3>
+        <div class="lig-special-grid" id="lig-special-grid"></div>
+      </section>
+
+      <!-- 5. 拼字补字 -->
+      <section class="tab-pane" id="pane-stitcher">
+        <div class="stitch-layout">
+          <!-- 左栏：缺字队列 -->
+          <div class="stitch-queue-col card">
+            <div class="card-head">
+              <h3>缺字队列</h3>
+              <span class="muted" id="stitch-saved-count">已确认 0 字</span>
+            </div>
+            <div class="stitch-input-row">
+              <input type="text" id="stitch-single-input" maxlength="4" placeholder="输入缺字如 嗎" />
+              <button class="btn btn-primary btn-sm" id="btn-stitch-add-char">拆字</button>
+            </div>
+            <textarea id="stitch-scan-text" rows="3" placeholder="粘贴一整段汉化台词，自动列出字体缺失的字…"></textarea>
+            <div class="stitch-scan-actions">
+              <button class="btn btn-sm" id="btn-stitch-scan">扫描台词缺字</button>
+              <button class="btn btn-sm" id="btn-stitch-load-sc">导入简体常用缺字</button>
+            </div>
+
+            <div class="queue-section-title">待补缺字</div>
+            <div class="char-chip-list" id="stitch-queue-list"></div>
+
+            <div class="queue-section-title mt-12">已写入配方的拼字</div>
+            <div class="saved-stitch-list" id="stitch-saved-list"></div>
+          </div>
+
+          <!-- 中栏：拆字与候选 -->
+          <div class="stitch-cands-col card">
+            <div class="card-head">
+              <h3 id="stitch-target-title">请选择或输入要拼合的字</h3>
+              <div class="ids-bar" id="stitch-ids-bar" hidden>
+                <select id="stitch-ids-select" title="常见拆字方式"></select>
+                <input type="text" id="stitch-ids-input" maxlength="8" placeholder="如 ⿰口馬" />
+                <button class="btn btn-sm" id="btn-stitch-reparse">重新搜索</button>
+              </div>
+            </div>
+            <p class="muted" id="stitch-cands-msg">支持左右结构（⿰）与上下结构（⿱）自动切偏旁与排名。</p>
+            <div class="cand-grid" id="stitch-cand-grid"></div>
+          </div>
+
+          <!-- 右栏：微调与确认 -->
+          <div class="stitch-editor-col card">
+            <div class="card-head">
+              <h3>微调与确认</h3>
+              <label class="chk-row"><input type="checkbox" id="stitch-union-preview" checked /> 预览合并结果 (Union)</label>
+            </div>
+
+            <div class="stitch-stage" id="stitch-stage">
+              <div class="muted">点击中间任意候选，在此精细调整。</div>
+            </div>
+
+            <div class="stitch-controls" id="stitch-controls" hidden>
+              <div class="donor-manual-row">
+                <label>第一部件(蓝) <input type="text" id="st-donor-a" maxlength="1" /></label>
+                <label class="chk-row"><input type="checkbox" id="st-whole-a" /> 整字</label>
+                <label>第二部件(墨) <input type="text" id="st-donor-b" maxlength="1" /></label>
+                <label class="chk-row"><input type="checkbox" id="st-whole-b" /> 整字</label>
+                <button class="btn btn-sm" id="btn-st-apply-donors">应用</button>
+              </div>
+
+              <div class="slider-row">
+                <span>第二部件缩放 <strong id="lbl-st-scale">100%</strong></span>
+                <input type="range" id="st-scale-b" min="65" max="135" step="1" value="100" />
+              </div>
+              <div class="slider-row">
+                <span>第二部件偏移 <strong id="lbl-st-offset">0u</strong></span>
+                <input type="range" id="st-offset-b" min="-220" max="220" step="4" value="0" />
+              </div>
+              <label class="chk-row"><input type="checkbox" id="st-union" checked /> 写入时自动布尔合并 (去除重叠轮廓)</label>
+
+              <div class="contour-pick-wrap">
+                <div class="contour-pick-head">
+                  <span class="muted">偏旁粘连应急：手动点选来源轮廓</span>
+                  <div>
+                    <button class="btn btn-sm" id="btn-inspect-a">拆左/上轮廓</button>
+                    <button class="btn btn-sm" id="btn-inspect-b">拆右/下轮廓</button>
+                  </div>
+                </div>
+                <div class="contour-picker-box" id="contour-picker-box" hidden></div>
+              </div>
+
+              <div class="stitch-save-row">
+                <button class="btn btn-primary btn-lg" id="btn-stitch-save">确认写入工程</button>
+                <button class="btn" id="btn-stitch-reset-sliders">重置滑块</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 导出 & 配方 -->
+      <section class="tab-pane" id="pane-export">
+        <div class="export-grid">
+          <div class="card">
+            <h3>导出字体与配方</h3>
+            <p class="muted">每次导出自动改名并递增版本号，避开 Photoshop / 系统的字体缓存。</p>
+
+            <div class="form-grid mt-12">
+              <label>
+                名称后缀
+                <input type="text" id="exp-suffix" value="整修" />
+              </label>
+              <label>
+                版本号
+                <div class="ver-row">
+                  <input type="number" id="exp-version" min="1" step="1" value="1" />
+                  <button class="btn btn-sm" id="btn-exp-ver-inc">+1</button>
+                </div>
+              </label>
+              <label class="full-span">
+                自定义完整字体名（留空则自动拼接）
+                <input type="text" id="exp-custom-name" placeholder="留空自动生成：原字体名（整修 v1）" />
+              </label>
+            </div>
+
+            <div class="export-preview-name mt-8">
+              预计字体名：<strong id="exp-preview-name">-</strong>
+            </div>
+            <label class="chk-row mt-8"><input type="checkbox" id="exp-include-recipe" checked /> 导出 TTF 时同时保存 .nekotype.json 配方文件</label>
+
+            <div class="export-btns mt-16">
+              <button class="btn btn-primary btn-lg" id="btn-export-ttf">导出整修后 TTF</button>
+              <button class="btn" id="btn-export-recipe">单独保存配方 JSON</button>
+              <button class="btn" id="btn-export-svg-v">导出竖排对比图 SVG</button>
+              <button class="btn" id="btn-export-svg-h">导出横排对比图 SVG</button>
+            </div>
+
+            <div class="export-result-box mt-12" id="export-result-box" hidden></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>自动测试对比图（修改前 vs 修改后）</h3>
+              <div class="seg-group" id="sheet-dir-group">
+                <button class="seg-btn active" data-dir="ttb">竖排测试页</button>
+                <button class="seg-btn" data-dir="ltr">横排测试页</button>
+              </div>
+            </div>
+            <div class="sheet-preview-wrap" id="sheet-preview-wrap">
+              <div class="muted">切换到此标签自动生成测试对比图…</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 系统字体选择弹窗 -->
+  <div class="modal-backdrop" id="sysfont-modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>选择本机已安装的 .ttf 字体</h3>
+        <button class="btn-link" id="btn-close-sysfont">关闭</button>
+      </div>
+      <input type="search" id="sysfont-search" placeholder="输入字体文件名关键字过滤，如 剪刀 / 神龙 / Aa…" />
+      <div class="sysfont-list" id="sysfont-list"></div>
+    </div>
+  </div>
+
+  <!-- Toast 提示 -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
