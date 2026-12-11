@@ -1,6 +1,6 @@
 """
-野猫修字台（NekoType）
-汉化字体整修与拼字补字桌面小工具 — 咲良田的野猫汉化组制作
+野猫拼字台（NekoType）
+用字体自己的偏旁补缺字 · 最小侵入 TrueType（.ttf）拼字工具 — 咲良田的野猫汉化组制作
 """
 
 from __future__ import annotations
@@ -8,11 +8,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-APP_NAME = "野猫修字台"
+APP_NAME = "野猫拼字台"
 APP_EN_NAME = "NekoType"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 APP_CREDIT = "咲良田的野猫汉化组制作"
-APP_TAGLINE = "竖排修复 · 日式标点 · 自由连字 · 拼字补字"
+APP_TAGLINE = "用字体自己的偏旁补缺字 · 最小侵入 TTF 拼字台"
 
 
 def get_bundle_root() -> Path:

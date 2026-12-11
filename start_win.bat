@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-REM 野猫修字台（NekoType）Windows 一键启动脚本 — 咲良田的野猫汉化组制作
+REM 野猫拼字台（NekoType）Windows 一键启动脚本 — 咲良田的野猫汉化组制作
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (

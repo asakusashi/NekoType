@@ -1,13 +1,12 @@
 """
-模块 4：拼字补字引擎（stitcher）
+拼字补字引擎（stitcher）
 核心思路：同一款字体自己的字形就是最好的原料。
 - 内置离线 cjkvi-ids 拆字表（支持左右 ⿰ 与 上下 ⿱）
 - 反向索引同偏旁来源字，自动筛除当前字体没有的字
 - 按 x / y 投影寻找最干净的空白分界带，自动绑定内孔轮廓避免孔洞错分
-- 候选按分界线接近度排序（标准严格 4×4=16，手写宽松 5×5=25）
-- 支持偏旁粘连时手动勾选/框选轮廓分组
-- 两个微调滑块：第二部件「缩放」「偏移」（⿰ 为水平，⿱ 为垂直）
-- 使用 skia-pathops 做布尔并集，写回 TTF 并自动继承竖排度量
+- 统一 4×4 = 16 个候选，整字压缩兜底放到末尾并标记
+- 支持部件 A / 部件 B 切换微调（缩放 + 偏移）与粘连手动分组
+- 预览不做布尔并集（毫秒级），写入一律做布尔并集 + 整数化 + 顺时针校验
 """
 
 from __future__ import annotations
@@ -21,7 +20,6 @@ from fontTools.ttLib import TTFont
 from nekotype import get_data_dir
 from nekotype.core.glyph_ops import (
     add_cmap_mapping,
-    get_glyph_bounds,
     get_ink_projection,
     get_path_bounds,
     glyph_to_contours,
@@ -134,7 +132,6 @@ class IDSDatabase:
             pool = self.lr_left.get(component, []) if side == "a" else self.lr_right.get(component, [])
         else:
             pool = self.tb_top.get(component, []) if side == "a" else self.tb_bottom.get(component, [])
-        # 优先常用基本区汉字（4E00..9FFF）
         found: list[str] = []
         seen: set[str] = set()
         for ch in pool:
@@ -155,7 +152,6 @@ class IDSDatabase:
                     found.append(ch)
                     if len(found) >= limit:
                         break
-        # 若该部件本身就是独立汉字且存在于字体中，放到候选末尾作为兜底参考
         if len(component) == 1 and ord(component) in cmap and component not in seen:
             found.append(component)
         return found
@@ -176,10 +172,7 @@ def _bbox_contains(outer: tuple[float, float, float, float], inner: tuple[float,
 
 
 def _group_holes_with_outers(contours: list[dict[str, Any]]) -> list[list[int]]:
-    """
-    将轮廓分组：把内孔轮廓（完全被另一个外轮廓包围且面积更小）绑定到最小的外包围轮廓。
-    这样切分偏旁时，「口」「日」「馬」的内孔永远不会跟外框拆散。
-    """
+    """将内孔轮廓绑定到最小外包围轮廓，防止切分偏旁时孔洞拆散。"""
     n = len(contours)
     if n == 0:
         return []
@@ -190,17 +183,13 @@ def _group_holes_with_outers(contours: list[dict[str, Any]]) -> list[list[int]]:
         best_area = float("inf")
         bi = contours[i]["bbox"]
         for j in range(n):
-            if i == j:
+            if i == j or areas[j] <= areas[i] * 1.05:
                 continue
-            if areas[j] <= areas[i] * 1.05:
-                continue
-            if _bbox_contains(contours[j]["bbox"], bi, pad=3.0):
-                if areas[j] < best_area:
-                    best_area = areas[j]
-                    best_p = j
+            if _bbox_contains(contours[j]["bbox"], bi, pad=3.0) and areas[j] < best_area:
+                best_area = areas[j]
+                best_p = j
         parent[i] = best_p
 
-    # 找顶层祖先
     def root(x: int) -> int:
         while parent[x] != -1:
             x = parent[x]
@@ -208,27 +197,12 @@ def _group_holes_with_outers(contours: list[dict[str, Any]]) -> list[list[int]]:
 
     groups: dict[int, list[int]] = {}
     for i in range(n):
-        r = root(i)
-        groups.setdefault(r, []).append(i)
+        groups.setdefault(root(i), []).append(i)
     return list(groups.values())
 
 
-def find_best_split(
-    font: TTFont,
-    glyph_name: str,
-    op: str = "⿰",
-) -> dict[str, Any]:
-    """
-    在字形中寻找最佳偏旁分界线（x 轴用于 ⿰，y 轴用于 ⿱）。
-    返回：
-      - split_pos: 归一化分界位置（相对 UPEM）
-      - split_coord: 字体坐标系分界位置
-      - gap_width: 空白带宽度（单位：1000 UPEM 等效）
-      - clean: 是否完全无轮廓跨越分界线
-      - sticky: 是否疑似偏旁粘连
-      - indices_a / indices_b: 自动分出的轮廓索引列表
-      - contours_count: 总轮廓数
-    """
+def find_best_split(font: TTFont, glyph_name: str, op: str = "⿰") -> dict[str, Any]:
+    """在字形中寻找最佳偏旁分界线（x 轴用于 ⿰，y 轴用于 ⿱）。"""
     upem = float(font["head"].unitsPerEm)
     contours = glyph_to_contours(font, glyph_name)
     if not contours:
@@ -244,9 +218,7 @@ def find_best_split(
         }
 
     full_path = glyph_to_path(font, glyph_name)
-    fb = get_path_bounds(full_path)
-    if not fb:
-        fb = (0.0, -0.12 * upem, upem, 0.88 * upem)
+    fb = get_path_bounds(full_path) or (0.0, -0.12 * upem, upem, 0.88 * upem)
 
     axis = "x" if op == "⿰" else "y"
     lo = fb[0] if axis == "x" else fb[1]
@@ -254,7 +226,6 @@ def find_best_split(
     span_len = max(hi - lo, 1.0)
 
     groups = _group_holes_with_outers(contours)
-    # 若只有 1 个连通外轮廓组，说明明显粘连
     if len(groups) == 1:
         mid = lo + span_len * (0.42 if op == "⿰" else 0.55)
         all_idx = sorted(groups[0])
@@ -269,7 +240,6 @@ def find_best_split(
             "contours_count": len(contours),
         }
 
-    # 计算每个轮廓组在 axis 上的区间 [g_lo, g_hi]
     group_spans: list[tuple[float, float, float, list[int]]] = []
     for g_idxs in groups:
         if axis == "x":
@@ -280,16 +250,13 @@ def find_best_split(
             g_hi = max(contours[i]["bbox"][3] for i in g_idxs)
         group_spans.append((g_lo, g_hi, (g_lo + g_hi) / 2.0, g_idxs))
 
-    # 1. 优先在轮廓组区间里找完全空白的竖带 / 横带（范围限制在字形 18%..82%）
-    # 对于 ⿰，左部通常在 20%~68%；对于 ⿱，上下分界通常在 25%~78%
     search_lo = lo + span_len * 0.18
     search_hi = lo + span_len * 0.82
     pref_center = lo + span_len * (0.43 if op == "⿰" else 0.54)
 
-    # 用投影直方图找最宽零密度带
     bins = 160
     hist = get_ink_projection(full_path, axis=axis, bins=bins, span=(lo, hi))
-    best_gap: tuple[float, float, float] | None = None  # (score, mid_coord, gap_w)
+    best_gap: tuple[float, float, float] | None = None
 
     i = 0
     while i < bins:
@@ -302,7 +269,6 @@ def find_best_split(
             cmid = (c0 + c1) / 2.0
             if search_lo <= cmid <= search_hi:
                 gw = (c1 - c0) * (1000.0 / upem)
-                # 综合空白宽度与靠近典型偏旁比例的得分
                 dist_pen = abs(cmid - pref_center) / span_len * 55.0
                 sc = gw - dist_pen
                 if best_gap is None or sc > best_gap[0]:
@@ -316,11 +282,9 @@ def find_best_split(
         gap_w = best_gap[2]
         clean = True
     else:
-        # 2. 没有完全空白带时，选投影密度最低且左右/上下两侧都有轮廓组的位置
         best_min = (float("inf"), pref_center)
         for b_idx in range(int(bins * 0.22), int(bins * 0.78)):
             coord = lo + ((b_idx + 0.5) / bins) * span_len
-            # 3-bin 平滑
             val = (hist[max(0, b_idx - 1)] + hist[b_idx] * 2 + hist[min(bins - 1, b_idx + 1)]) / 4.0
             pen = abs(coord - pref_center) / span_len * 25.0
             score = val + pen
@@ -330,9 +294,6 @@ def find_best_split(
         gap_w = 0.0
         clean = False
 
-    # 按组中心分配到 A / B：
-    # ⿰: A=左 (cx <= split_coord), B=右 (cx > split_coord)
-    # ⿱: A=上 (cy >= split_coord), B=下 (cy < split_coord)
     idx_a: list[int] = []
     idx_b: list[int] = []
     crossing = 0
@@ -340,17 +301,10 @@ def find_best_split(
         if g_lo < split_coord < g_hi and (min(split_coord - g_lo, g_hi - split_coord) > 0.045 * upem):
             crossing += 1
         if op == "⿰":
-            if g_mid <= split_coord:
-                idx_a.extend(g_idxs)
-            else:
-                idx_b.extend(g_idxs)
+            (idx_a if g_mid <= split_coord else idx_b).extend(g_idxs)
         else:
-            if g_mid >= split_coord:
-                idx_a.extend(g_idxs)
-            else:
-                idx_b.extend(g_idxs)
+            (idx_a if g_mid >= split_coord else idx_b).extend(g_idxs)
 
-    # 保证两侧都不空（若一侧空了，按组中心排序至少分出一个组）
     if not idx_a or not idx_b:
         ordered = sorted(group_spans, key=lambda t: t[2], reverse=(op == "⿱"))
         idx_a = list(ordered[0][3])
@@ -371,11 +325,7 @@ def find_best_split(
     }
 
 
-def _extract_part_path(
-    font: TTFont,
-    donor_char: str,
-    indices: list[int],
-) -> pathops.Path:
+def _extract_part_path(font: TTFont, donor_char: str, indices: list[int]) -> pathops.Path:
     cmap = font.getBestCmap() or {}
     g = cmap.get(ord(donor_char))
     if not g:
@@ -390,22 +340,39 @@ def _extract_part_path(
     return out
 
 
+def _apply_part_tweak(path: pathops.Path, op: str, scale: float, offset_units: float, upem: float) -> pathops.Path:
+    if len(path) == 0:
+        return path
+    scale = max(0.45, min(1.5, float(scale)))
+    offset = float(offset_units) * (upem / 1000.0)
+    b = get_path_bounds(path)
+    if not b:
+        return path
+    pivot = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
+    if op == "⿰":
+        if abs(scale - 1.0) > 1e-3:
+            path = scale_path(path, scale, 1.0, pivot=pivot)
+        if abs(offset) > 0.1:
+            path = translate_path(path, offset, 0.0)
+    else:
+        if abs(scale - 1.0) > 1e-3:
+            path = scale_path(path, 1.0, scale, pivot=pivot)
+        if abs(offset) > 0.1:
+            path = translate_path(path, 0.0, offset)
+    return path
+
+
 def compose_stitched_path(
     font: TTFont,
     spec: dict[str, Any],
     do_union: bool = True,
 ) -> tuple[pathops.Path, dict[str, Any]]:
     """
-    按拼字配方 spec 生成拼合后的路径：
-      - op: '⿰'（左右）或 '⿱'（上下）
-      - donor_a / donor_b: 来源字
-      - contours_a / contours_b: 可选轮廓索引列表（省略则自动按投影切分）
-      - scale_b: 第二部件缩放（0.5~1.4，默认 1.0）
-      - offset_b: 第二部件偏移（以 1000 UPEM 为单位，⿰ 向右为正，⿱ 向上为正）
+    按拼字记录 spec 生成拼合后的路径（支持 A/B 各自缩放偏移，预览不求并集，写入一律求并集）。
     """
     upem = float(font["head"].unitsPerEm)
     cmap = font.getBestCmap() or {}
-    op = spec.get("op", "⿰")
+    op = "⿱" if spec.get("op") == "⿱" else "⿰"
     da = spec.get("donor_a", "")
     db = spec.get("donor_b", "")
     if len(da) != 1 or len(db) != 1 or ord(da) not in cmap or ord(db) not in cmap:
@@ -413,7 +380,6 @@ def compose_stitched_path(
 
     ga, gb = cmap[ord(da)], cmap[ord(db)]
 
-    # 允许单字作为独立部件直接拼合（例如用户强行选了「口」+「馬」）
     idx_a = spec.get("contours_a")
     idx_b = spec.get("contours_b")
     split_a_info = None
@@ -434,10 +400,6 @@ def compose_stitched_path(
     pa = _extract_part_path(font, da, idx_a)
     pb = _extract_part_path(font, db, idx_b)
 
-    scale_b = max(0.45, min(1.5, float(spec.get("scale_b", 1.0))))
-    offset_b = float(spec.get("offset_b", 0.0)) * (upem / 1000.0)
-
-    # 独立单字做偏旁时，若未手动指定缩放偏移，先粗略压缩到对应半格
     if spec.get("whole_a") and len(pa) > 0:
         ba = get_path_bounds(pa)
         if ba:
@@ -453,27 +415,22 @@ def compose_stitched_path(
             else:
                 pb = scale_path(pb, 0.96, 0.54, pivot=((bb[0] + bb[2]) / 2.0, bb[1]))
 
-    # 应用第二部件的两个微调滑块：缩放 + 偏移
-    if len(pb) > 0:
-        bb = get_path_bounds(pb)
-        if bb:
-            if op == "⿰":
-                # 以右部件中心为轴做水平缩放 + 水平偏移
-                pivot = ((bb[0] + bb[2]) / 2.0, (bb[1] + bb[3]) / 2.0)
-                if abs(scale_b - 1.0) > 1e-3:
-                    pb = scale_path(pb, scale_b, 1.0, pivot=pivot)
-                if abs(offset_b) > 0.1:
-                    pb = translate_path(pb, offset_b, 0.0)
-            else:
-                # 上下结构：以下部件中心为轴做垂直缩放 + 垂直偏移
-                pivot = ((bb[0] + bb[2]) / 2.0, (bb[1] + bb[3]) / 2.0)
-                if abs(scale_b - 1.0) > 1e-3:
-                    pb = scale_path(pb, 1.0, scale_b, pivot=pivot)
-                if abs(offset_b) > 0.1:
-                    pb = translate_path(pb, 0.0, offset_b)
+    pa = _apply_part_tweak(
+        pa,
+        op,
+        float(spec.get("scale_a", 1.0)),
+        float(spec.get("offset_a", 0.0)),
+        upem,
+    )
+    pb = _apply_part_tweak(
+        pb,
+        op,
+        float(spec.get("scale_b", 1.0)),
+        float(spec.get("offset_b", 0.0)),
+        upem,
+    )
 
-    use_union = do_union and bool(spec.get("union", True))
-    merged = union_paths([pa, pb], simplify=use_union)
+    merged = union_paths([pa, pb], simplify=do_union)
     return merged, {
         "ok": True,
         "svg_a": path_to_svg_d(pa),
@@ -490,12 +447,11 @@ def generate_candidates(
     font: TTFont,
     target_char: str,
     ids_override: str | None = None,
-    profile: str = "standard",
 ) -> dict[str, Any]:
     """
-    为目标缺字生成拼字候选网格：
-    - 标准模式：分界线对齐严格排序，取前 4×4 = 16 个候选
-    - 手写模式：放宽分界线与粘连门槛，取前 5×5 = 25 个候选供挑选
+    为目标缺字生成统一 4×4 = 16 个拼字候选：
+    - 统一一套权重，取消双套规则
+    - 整字压缩兜底放到末尾并标注 whole_fallback=True
     """
     upem = float(font["head"].unitsPerEm)
     cmap = font.getBestCmap() or {}
@@ -514,15 +470,14 @@ def generate_candidates(
             "ids": ids_expr,
             "ids_options": all_ids,
             "supported": False,
-            "message": "该字暂不是 ⿰(左右) 或 ⿱(上下) 二元结构，你可以手动输入如「⿰口馬」或「⿱艹化」来尝试拼字。",
+            "message": "该字暂不是「左右」或「上下」二元结构，你可以直接选择「左右」/「上下」并填入两个包含对应偏旁的参考字来拼。",
             "donors_a": [],
             "donors_b": [],
             "candidates": [],
         }
 
     op, part_a, part_b = parsed
-    is_hw = profile == "handwriting"
-    top_k = 5 if is_hw else 4
+    top_k = 4
 
     raw_a = db.find_donors(op, "a", part_a, cmap, limit=30)
     raw_b = db.find_donors(op, "b", part_b, cmap, limit=30)
@@ -548,41 +503,41 @@ def generate_candidates(
                     "sticky": False,
                     "indices_a": [c["index"] for c in cs],
                     "indices_b": [c["index"] for c in cs],
-                    "quality": -30.0,  # 独立单字仅作兜底
+                    "quality": -30.0,
                 })
                 continue
             sp = find_best_split(font, g, op)
-            # 单字切分质量分
-            q = (40.0 if sp["clean"] else (12.0 if is_hw else -10.0)) + min(sp["gap_width"], 65.0)
+            q = (40.0 if sp["clean"] else 0.0) + min(sp["gap_width"], 65.0)
             scored.append({
                 "char": ch,
                 "whole": False,
                 **sp,
                 "quality": q,
             })
-        scored.sort(key=lambda d: -d["quality"])
-        return scored[: max(top_k + 3, 8)]
+        scored.sort(key=lambda d: (1 if d["whole"] else 0, -d["quality"]))
+        return scored[: max(top_k + 4, 8)]
 
     donors_a = eval_donors(raw_a, part_a)
     donors_b = eval_donors(raw_b, part_b)
 
-    # 组合并按分界线接近度排序
-    pair_list: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
-    for da in donors_a[: top_k + 2]:
-        for db_item in donors_b[: top_k + 2]:
+    normal_pairs: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+    fallback_pairs: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
+    for da in donors_a[: top_k + 3]:
+        for db_item in donors_b[: top_k + 3]:
             diff_u = abs(da["split_pos"] - db_item["split_pos"]) * 1000.0
-            # 手写模式大幅放宽分界线对齐权重，让更多不同手写形态露面
-            diff_weight = 0.85 if is_hw else 2.2
-            score = (da["quality"] + db_item["quality"]) * 0.5 - diff_u * diff_weight
+            score = (da["quality"] + db_item["quality"]) * 0.5 - diff_u * 1.6
             if da["whole"] or db_item["whole"]:
-                score -= 60.0
-            pair_list.append((score, da, db_item))
+                fallback_pairs.append((score - 60.0, da, db_item))
+            else:
+                normal_pairs.append((score, da, db_item))
 
-    pair_list.sort(key=lambda t: -t[0])
-    max_cands = 25 if is_hw else 16
+    normal_pairs.sort(key=lambda t: -t[0])
+    fallback_pairs.sort(key=lambda t: -t[0])
+    # 正常偏旁切分在前，整字压缩兜底放到末尾
+    ordered_pairs = (normal_pairs + fallback_pairs)[:16]
 
     candidates: list[dict[str, Any]] = []
-    for rank, (score, da, db_item) in enumerate(pair_list[:max_cands]):
+    for rank, (_score, da, db_item) in enumerate(ordered_pairs):
         spec = {
             "op": op,
             "donor_a": da["char"],
@@ -591,14 +546,15 @@ def generate_candidates(
             "whole_b": db_item["whole"],
             "contours_a": da["indices_a"],
             "contours_b": db_item["indices_b"],
+            "scale_a": 1.0,
+            "offset_a": 0.0,
             "scale_b": 1.0,
             "offset_b": 0.0,
-            "union": False,  # 网格缩略图不做布尔并集以保证毫秒级响应
         }
         _, info = compose_stitched_path(font, spec, do_union=False)
         if not info.get("ok"):
             continue
-        diff_u = round(abs(da["split_pos"] - db_item["split_pos"]) * 1000.0, 1)
+        is_whole_fallback = bool(da["whole"] or db_item["whole"])
         candidates.append({
             "rank": rank + 1,
             "op": op,
@@ -606,15 +562,14 @@ def generate_candidates(
             "donor_b": db_item["char"],
             "whole_a": da["whole"],
             "whole_b": db_item["whole"],
+            "whole_fallback": is_whole_fallback,
             "split_a": da["split_coord"],
             "split_b": db_item["split_coord"],
-            "split_diff": diff_u,
-            "sticky": da["sticky"] or db_item["sticky"],
+            "sticky": bool(da["sticky"] or db_item["sticky"]),
             "indices_a": da["indices_a"],
             "indices_b": db_item["indices_b"],
             "svg_a": info["svg_a"],
             "svg_b": info["svg_b"],
-            "score": round(score, 1),
         })
 
     return {
@@ -630,12 +585,12 @@ def generate_candidates(
         "donors_a": [d["char"] for d in donors_a],
         "donors_b": [d["char"] for d in donors_b],
         "candidates": candidates,
-        "message": "" if candidates else "当前字体中缺少可提取偏旁的同结构来源字，可尝试手动输入其他来源字。",
+        "message": "" if candidates else "当前字体缺少可直接切分的同结构参考字，可在上方手动填写包含对应偏旁的字来拼。",
     }
 
 
 def inspect_donor_contours(font: TTFont, donor_char: str, op: str = "⿰") -> dict[str, Any]:
-    """返回单个来源字的全部独立轮廓 SVG 与包围盒（供偏旁粘连时手动点选/框选分组）。"""
+    """返回单个来源字的全部独立轮廓 SVG 与包围盒（供偏旁粘连时手动点选切换归属）。"""
     cmap = font.getBestCmap() or {}
     upem = float(font["head"].unitsPerEm)
     if len(donor_char) != 1 or ord(donor_char) not in cmap:
@@ -664,47 +619,75 @@ def inspect_donor_contours(font: TTFont, donor_char: str, op: str = "⿰") -> di
 def apply_stitches(
     font: TTFont,
     stitches: dict[str, dict[str, Any]],
-    vert_origin_y: float,
 ) -> dict[str, Any]:
-    """将配方中已确认的所有拼字补字写入字体（自动写 cmap、hmtx、vmtx 统一 tsb）。"""
+    """
+    将已确认的所有拼字写入字体：
+    - 新字形只追加到 glyphOrder 末尾
+    - 若目标码位已存在，默认跳过绝不覆盖；仅 allow_replace=True 时新建字形并重映射该码位
+    - 继承来源字 A 的 hmtx / vmtx / hdmx / LTSH，不做其他表重写
+    """
     if not stitches:
-        return {"applied": 0, "skipped": []}
-    upem = int(font["head"].unitsPerEm)
+        return {
+            "applied": 0,
+            "skipped": [],
+            "added_glyphs": [],
+            "replaced_codepoints": set(),
+        }
+
+    existing_cmap = dict(font.getBestCmap() or {})
     applied = 0
     skipped: list[str] = []
+    added_glyphs: list[str] = []
+    replaced_codepoints: set[int] = set()
 
     for target_ch, spec in stitches.items():
         if len(target_ch) != 1:
             continue
+        cp = ord(target_ch)
+        already_exists = cp in existing_cmap
+        allow_replace = bool(spec.get("allow_replace", False))
+        if already_exists and not allow_replace:
+            skipped.append(target_ch)
+            continue
+
         merged_p, info = compose_stitched_path(font, spec, do_union=True)
         if not info.get("ok") or len(merged_p) == 0:
             skipped.append(target_ch)
             continue
-        cp = ord(target_ch)
-        gname = f"uni{cp:04X}" if cp <= 0xFFFF else f"u{cp:04X}"
-        # 若原字体已有该字形，用唯一名以免误伤其他 cmap 引用
-        existing_cmap = font.getBestCmap() or {}
-        if cp in existing_cmap:
-            dst = existing_cmap[cp]
-        else:
-            dst = unique_glyph_name(font, f"nk_{gname}")
-        write_glyph_path(
+
+        donor_a = spec.get("donor_a", "")
+        donor_glyph = existing_cmap.get(ord(donor_a)) if len(donor_a) == 1 else None
+
+        base_name = f"uni{cp:04X}" if cp <= 0xFFFF else f"u{cp:04X}"
+        cand_name = f"{base_name}_rep" if already_exists else base_name
+        dst = unique_glyph_name(font, cand_name)
+
+        actual_name = write_glyph_path(
             font,
             dst,
             merged_p,
-            advance_width=upem,
-            vert_advance=upem,
-            vert_origin_y=vert_origin_y,
-            simplify_before_write=bool(spec.get("union", True)),
+            donor_glyph_name=donor_glyph,
         )
-        add_cmap_mapping(font, cp, dst)
+        add_cmap_mapping(font, cp, actual_name)
+        added_glyphs.append(actual_name)
+        if already_exists:
+            replaced_codepoints.add(cp)
         applied += 1
 
-    return {"applied": applied, "skipped": skipped}
+    return {
+        "applied": applied,
+        "skipped": skipped,
+        "added_glyphs": added_glyphs,
+        "replaced_codepoints": replaced_codepoints,
+    }
 
 
-def extract_missing_from_text(font: TTFont, text: str, already_stitched: set[str] | None = None) -> list[dict[str, Any]]:
-    """台词批量模式：从一段汉化台词中提取当前字体缺失的字符，附带 IDS 拆字建议。"""
+def extract_missing_from_text(
+    font: TTFont,
+    text: str,
+    already_stitched: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """从粘贴的台词中扫描当前字体缺失的字符，附带拆字建议。"""
     cmap = font.getBestCmap() or {}
     db = get_ids_db()
     stitched = already_stitched or set()
@@ -725,6 +708,9 @@ def extract_missing_from_text(font: TTFont, text: str, already_stitched: set[str
                 "char": ch,
                 "cp": f"U+{cp:04X}",
                 "ids": exprs[0] if exprs else "",
+                "op": parsed[0] if parsed else "",
+                "part_a": parsed[1] if parsed else "",
+                "part_b": parsed[2] if parsed else "",
                 "can_stitch": parsed is not None,
                 "stitched": ch in stitched,
             })

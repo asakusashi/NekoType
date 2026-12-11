@@ -1,19 +1,25 @@
 """
-共享底层字形引擎（glyph_ops）
-负责：轮廓读取（含复合字形分解）、精确包围盒、几何变换、
-笔画粗细补偿、skia-pathops 布尔合并、TrueType 二次贝塞尔写回、SVG 路径导出。
+底层字形引擎（glyph_ops）
+仅保留拼字核心能力：
+- 轮廓读取（含复合字形分解）与包围盒计算
+- 平移、缩放与 skia-pathops 布尔并集
+- 经 RoundingPen 整数化 + AreaPen 顺时针校验的 TrueType 二次贝塞尔写回
+- 继承来源字 hmtx / vmtx / hdmx / LTSH，绝不重算原字体全局表
+- SVG 路径导出与投影切分辅助
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
 import pathops
 from fontTools.misc.transform import Transform
+from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
+from fontTools.pens.roundingPen import RoundingPen
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -67,12 +73,7 @@ def glyph_to_path(font: TTFont, glyph_name: str, transform: Transform | None = N
 def glyph_to_contours(font: TTFont, glyph_name: str) -> list[dict[str, Any]]:
     """
     将字形拆分为独立轮廓列表，每条轮廓包含：
-    - index: 索引
-    - path: pathops.Path
-    - bbox: (x0, y0, x1, y1)
-    - area: 有符号近似面积（用于区分外轮廓与孔洞）
-    - cx, cy: 中心点
-    - svg_d: SVG path 字符串（字体原始 Y 向上坐标系）
+    - index, path, bbox, area, cx, cy, svg_d
     """
     full = glyph_to_path(font, glyph_name)
     contours: list[dict[str, Any]] = []
@@ -145,33 +146,6 @@ def scale_path(
     return transform_path(path, t)
 
 
-def rotate_path_deg(
-    path: pathops.Path,
-    deg_ccw: float,
-    pivot: tuple[float, float] = (0.0, 0.0),
-) -> pathops.Path:
-    """绕 pivot 旋转（正值为逆时针，-90 为顺时针 90°）。"""
-    px, py = pivot
-    rad = math.radians(deg_ccw)
-    t = Transform().translate(px, py).rotate(rad).translate(-px, -py)
-    return transform_path(path, t)
-
-
-def shear_path_x(
-    path: pathops.Path,
-    deg: float,
-    pivot: tuple[float, float] = (0.0, 0.0),
-) -> pathops.Path:
-    """绕 pivot 水平倾斜（正值顶部向右倾，适合斜感叹号）。"""
-    px, py = pivot
-    tan_v = math.tan(math.radians(deg))
-    t = Transform().translate(px, py).skew(math.radians(deg), 0).translate(-px, -py)
-    # 避免极小角度浮点噪声
-    if abs(tan_v) < 1e-5:
-        return pathops.Path(path)
-    return transform_path(path, t)
-
-
 def simplify_path(path: pathops.Path, fix_winding: bool = True) -> pathops.Path:
     """使用 skia-pathops 简化重叠路径并规范 TrueType 绕向（外轮廓顺时针）。"""
     if len(path) == 0:
@@ -186,7 +160,7 @@ def simplify_path(path: pathops.Path, fix_winding: bool = True) -> pathops.Path:
 
 
 def union_paths(paths: Sequence[pathops.Path], simplify: bool = True) -> pathops.Path:
-    """将多个路径做布尔并集（skia-pathops），自动消除重叠区域。"""
+    """将多个路径做布尔并集（skia-pathops），自动消除重叠区域并规范顺时针外轮廓。"""
     non_empty = [p for p in paths if len(p) > 0]
     if not non_empty:
         return pathops.Path()
@@ -199,7 +173,6 @@ def union_paths(paths: Sequence[pathops.Path], simplify: bool = True) -> pathops
             p.draw(pen)
         return merged
     try:
-        # 先规范各分量绕向，再统一求并集
         cleaned = []
         for p in non_empty:
             try:
@@ -214,7 +187,6 @@ def union_paths(paths: Sequence[pathops.Path], simplify: bool = True) -> pathops
             return result
     except pathops.PathOpsError:
         pass
-    # 回退：直接叠加轮廓
     merged = pathops.Path()
     pen = merged.getPen()
     for p in non_empty:
@@ -222,26 +194,34 @@ def union_paths(paths: Sequence[pathops.Path], simplify: bool = True) -> pathops
     return merged
 
 
-def compensate_stroke_x(path: pathops.Path, delta_x: float) -> pathops.Path:
-    """
-    水平笔画粗细补偿（用于标准字体感叹号/问号横向压缩后避免竖笔变细）。
-    通过左右微移 ±delta_x/2 并与原轮廓求并集实现平滑增粗，避免尖角爆出。
-    """
-    if delta_x <= 0.8 or len(path) == 0:
-        return pathops.Path(path)
-    half = min(delta_x / 2.0, 22.0)
-    left = translate_path(path, -half, 0.0)
-    right = translate_path(path, half, 0.0)
-    return union_paths([left, path, right], simplify=True)
-
-
 def path_to_tt_glyph(path: pathops.Path, max_err: float = 1.0) -> Glyph:
-    """将 pathops.Path 转回 TrueType 二次贝塞尔 Glyph（坐标取整并重算边界）。"""
+    """
+    将 pathops.Path 转回 TrueType 二次贝塞尔 Glyph：
+    - 经过 RoundingPen 整数化所有坐标，防止浮点产生退化线段
+    - 写入前确保轮廓外向顺时针，写入后用 AreaPen 校验 < 0
+    """
+    norm_path = simplify_path(path, fix_winding=True) if len(path) > 0 else path
     tt_pen = TTGlyphPen(None)
-    if len(path) > 0:
-        cu2qu_pen = Cu2QuPen(tt_pen, max_err=max_err, reverse_direction=False)
-        path.draw(cu2qu_pen)
+    if len(norm_path) > 0:
+        round_pen = RoundingPen(tt_pen)
+        cu2qu_pen = Cu2QuPen(round_pen, max_err=max_err, reverse_direction=False)
+        norm_path.draw(cu2qu_pen)
     glyph = tt_pen.glyph(dropImpliedOnCurves=True)
+    if glyph.numberOfContours > 0:
+        apen = AreaPen(None)
+        glyph.draw(apen, None)
+        if apen.value >= 0:
+            # 极端情形兜底反序后重绘
+            rev_path = pathops.Path(norm_path)
+            rev_path.reverse()
+            tt_pen2 = TTGlyphPen(None)
+            round_pen2 = RoundingPen(tt_pen2)
+            cu2qu_pen2 = Cu2QuPen(round_pen2, max_err=max_err, reverse_direction=False)
+            rev_path.draw(cu2qu_pen2)
+            glyph = tt_pen2.glyph(dropImpliedOnCurves=True)
+            apen2 = AreaPen(None)
+            glyph.draw(apen2, None)
+            assert apen2.value < 0, f"TrueType 外轮廓必须为顺时针（AreaPen={apen2.value}）"
     return glyph
 
 
@@ -255,17 +235,6 @@ def path_to_svg_d(path: pathops.Path, precision: int = 1) -> str:
     return pen.getCommands()
 
 
-def glyph_to_svg_d(font: TTFont, glyph_name: str, precision: int = 1) -> str:
-    """直接将字体中某字形导出为 SVG path `d` 字符串。"""
-    gs = font.getGlyphSet()
-    if glyph_name not in gs:
-        return ""
-    fmt = f"%.{precision}f"
-    pen = SVGPathPen(gs, ntos=lambda v: _fmt_num(v, fmt))
-    gs[glyph_name].draw(pen)
-    return pen.getCommands()
-
-
 def _fmt_num(v: float, fmt: str) -> str:
     s = fmt % v
     if "." in s:
@@ -274,14 +243,27 @@ def _fmt_num(v: float, fmt: str) -> str:
 
 
 def ensure_writable_post(font: TTFont) -> None:
-    """确保 post 表支持新增自定义字形名（格式 2.0 或 3.0）。"""
+    """
+    确保 post 表支持新增自定义字形名：
+    - format 3.0 保持不变
+    - format 2.0 保留既有 extraNames 与 mapping，绝不清空
+    - 其他旧格式升级为 2.0 并保留已有字段
+    """
     if "post" not in font:
         return
     post = font["post"]
-    if post.formatType not in (2.0, 3.0):
-        post.formatType = 2.0
-        post.extraNames = []
-        post.mapping = {}
+    fmt = float(post.formatType)
+    if fmt == 3.0:
+        return
+    if fmt == 2.0:
+        if not hasattr(post, "extraNames") or post.extraNames is None:
+            post.extraNames = []
+        if not hasattr(post, "mapping") or post.mapping is None:
+            post.mapping = {}
+        return
+    post.formatType = 2.0
+    post.extraNames = list(getattr(post, "extraNames", []) or [])
+    post.mapping = dict(getattr(post, "mapping", {}) or {})
 
 
 def unique_glyph_name(font: TTFont, base: str) -> str:
@@ -298,104 +280,125 @@ def unique_glyph_name(font: TTFont, base: str) -> str:
     return f"{safe}_{idx}"
 
 
+def _preload_device_metrics(font: TTFont) -> None:
+    """在修改 glyphOrder 前先反编译并转成普通 dict，避免懒加载 _GlyphnamedList 索引错位。"""
+    if "hdmx" in font:
+        hdmx_tbl = font["hdmx"].hdmx
+        for ppem, widths in list(hdmx_tbl.items()):
+            if not isinstance(widths, dict):
+                hdmx_tbl[ppem] = dict(widths)
+    if "LTSH" in font:
+        if not isinstance(font["LTSH"].yPels, dict):
+            font["LTSH"].yPels = dict(font["LTSH"].yPels)
+
+
+def _sync_device_metrics(font: TTFont, new_glyph: str, donor_glyph: str | None, fallback_aw: int) -> None:
+    """如果原字体含 hdmx / LTSH，为新字形按来源字补齐条目，避免表长不一致或整表丢失。"""
+    if "hdmx" in font:
+        upem = max(1, int(font["head"].unitsPerEm))
+        hdmx_tbl = font["hdmx"].hdmx
+        for ppem, widths in list(hdmx_tbl.items()):
+            w_dict = widths if isinstance(widths, dict) else dict(widths)
+            if donor_glyph and donor_glyph in w_dict:
+                w_dict[new_glyph] = int(w_dict[donor_glyph])
+            else:
+                w_dict[new_glyph] = max(0, min(255, int(round(fallback_aw * ppem / upem))))
+            hdmx_tbl[ppem] = w_dict
+
+    if "LTSH" in font:
+        y_pels = font["LTSH"].yPels
+        if not isinstance(y_pels, dict):
+            y_pels = dict(y_pels)
+            font["LTSH"].yPels = y_pels
+        if donor_glyph and donor_glyph in y_pels:
+            y_pels[new_glyph] = int(y_pels[donor_glyph])
+        else:
+            y_pels[new_glyph] = 1
+
+
 def write_glyph_path(
     font: TTFont,
     glyph_name: str,
     path: pathops.Path,
-    advance_width: int,
-    vert_advance: int | None = None,
-    vert_origin_y: float | None = None,
-    simplify_before_write: bool = False,
+    donor_glyph_name: str | None = None,
     max_err: float = 1.0,
 ) -> str:
     """
-    将 pathops.Path 写入 font['glyf']（新建或覆盖），同步更新 glyphOrder、hmtx、vmtx、maxp。
+    将拼字路径作为全新字形追加到 glyphOrder 末尾：
+    - 绝不覆盖已有字形
+    - 继承来源字 A 的 hmtx 步进、vmtx 步进及 tsb 公式（new_tsb = donor_tsb + (donor_yMax - new_yMax)）
+    - 写入后用 BoundsPen 实测回填 lsb = round(x0) 与新 yMax
+    - 同步补齐 hdmx / LTSH（若有），按需扩展 head 包围盒
     """
     ensure_writable_post(font)
+    _preload_device_metrics(font)
     glyf = font["glyf"]
     hmtx = font["hmtx"]
     upem = int(font["head"].unitsPerEm)
 
-    final_path = simplify_path(path) if simplify_before_write else path
-    glyph = path_to_tt_glyph(final_path, max_err=max_err)
-
     order = font.getGlyphOrder()
-    if glyph_name not in order:
-        order.append(glyph_name)
-        font.setGlyphOrder(order)
+    if glyph_name in order or glyph_name in glyf:
+        glyph_name = unique_glyph_name(font, glyph_name)
 
+    donor_bounds = get_glyph_bounds(font, donor_glyph_name) if donor_glyph_name else None
+    donor_aw = (
+        int(hmtx.metrics[donor_glyph_name][0])
+        if (donor_glyph_name and donor_glyph_name in hmtx.metrics)
+        else upem
+    )
+
+    glyph = path_to_tt_glyph(path, max_err=max_err)
+
+    order.append(glyph_name)
+    font.setGlyphOrder(order)
     glyf[glyph_name] = glyph
     glyph.recalcBounds(glyf)
+    # 先填入临时 hmtx/vmtx（getGlyphSet 要求 glyph_name 已存在于 metrics 中）
+    init_lsb = int(round(glyph.xMin)) if glyph.numberOfContours > 0 else 0
+    hmtx.metrics[glyph_name] = (donor_aw, init_lsb)
+    if "vmtx" in font:
+        font["vmtx"].metrics[glyph_name] = (upem, 0)
 
-    if glyph.numberOfContours > 0:
-        lsb = int(round(glyph.xMin))
-        y_max = int(round(glyph.yMax))
+    # 写入后用 BoundsPen 实测曲线包围盒并回填精确 lsb
+    measured = get_glyph_bounds(font, glyph_name)
+    if measured is not None:
+        x0, y0, x1, y1 = measured
+        lsb = int(round(x0))
+        new_ymax = y1
+        # 按需扩展 head 全局包围盒，不缩小原有范围
+        head = font["head"]
+        head.xMin = min(int(head.xMin), int(math.floor(x0)))
+        head.yMin = min(int(head.yMin), int(math.floor(y0)))
+        head.xMax = max(int(head.xMax), int(math.ceil(x1)))
+        head.yMax = max(int(head.yMax), int(math.ceil(y1)))
     else:
         lsb = 0
-        y_max = 0
+        new_ymax = 0.0
 
-    hmtx.metrics[glyph_name] = (int(round(advance_width)), lsb)
+    hmtx.metrics[glyph_name] = (donor_aw, lsb)
 
     if "vmtx" in font:
-        v_adv = int(round(vert_advance if vert_advance is not None else upem))
-        if glyph.numberOfContours > 0 and vert_origin_y is not None:
-            tsb = int(round(vert_origin_y - y_max))
+        vmtx_metrics = font["vmtx"].metrics
+        if donor_glyph_name and donor_glyph_name in vmtx_metrics:
+            donor_ah, donor_tsb = vmtx_metrics[donor_glyph_name]
+        else:
+            donor_ah, donor_tsb = upem, int(round(0.88 * upem - new_ymax))
+        if measured is not None and donor_bounds is not None:
+            donor_ymax = donor_bounds[3]
+            tsb = int(round(float(donor_tsb) + (float(donor_ymax) - float(new_ymax))))
+        elif measured is not None:
+            tsb = int(round(donor_tsb))
         else:
             tsb = 0
-        font["vmtx"].metrics[glyph_name] = (v_adv, tsb)
+        vmtx_metrics[glyph_name] = (int(donor_ah), tsb)
 
-    font["maxp"].numGlyphs = len(font.getGlyphOrder())
+    _sync_device_metrics(font, glyph_name, donor_glyph_name, donor_aw)
+    font["maxp"].numGlyphs = len(order)
     return glyph_name
 
 
-def clone_glyph_transformed(
-    font: TTFont,
-    src_glyph: str,
-    dst_glyph: str,
-    transform: Transform,
-    advance_width: int | None = None,
-    vert_advance: int | None = None,
-    vert_origin_y: float | None = None,
-) -> str:
-    """将源字形做几何变换后写入目标字形名（不修改源字形，保留原字形平滑度）。"""
-    path = glyph_to_path(font, src_glyph, transform=transform)
-    aw = advance_width if advance_width is not None else font["hmtx"].metrics[src_glyph][0]
-    return write_glyph_path(
-        font,
-        dst_glyph,
-        path,
-        advance_width=aw,
-        vert_advance=vert_advance,
-        vert_origin_y=vert_origin_y,
-        simplify_before_write=False,
-    )
-
-
-def translate_glyph_in_place(font: TTFont, glyph_name: str, dx: float, dy: float) -> None:
-    """原地平移一个 TrueType 字形（直接改轮廓点，避免重复曲线拟合失真）。"""
-    if abs(dx) < 0.5 and abs(dy) < 0.5:
-        return
-    idx_x = int(round(dx))
-    idx_y = int(round(dy))
-    if idx_x == 0 and idx_y == 0:
-        return
-    glyf = font["glyf"]
-    g = glyf[glyph_name]
-    if g.isComposite():
-        for comp in g.components:
-            cx, cy = getattr(comp, "x", 0), getattr(comp, "y", 0)
-            comp.x = cx + idx_x
-            comp.y = cy + idx_y
-    elif g.numberOfContours > 0:
-        g.coordinates.translate((idx_x, idx_y))
-    g.recalcBounds(glyf)
-    aw, _ = font["hmtx"].metrics[glyph_name]
-    lsb = int(round(g.xMin)) if g.numberOfContours != 0 else 0
-    font["hmtx"].metrics[glyph_name] = (aw, lsb)
-
-
 def add_cmap_mapping(font: TTFont, codepoint: int, glyph_name: str) -> None:
-    """将 Unicode 码位写入 cmap（兼容 BMP format 4 与全平面 format 12）。"""
+    """将 Unicode 码位写入 cmap（兼容 BMP format 4 与全平面 format 12，不动 format 14 IVS）。"""
     cmap_tbl = font["cmap"]
     has_fmt12 = False
     for sub in cmap_tbl.tables:
@@ -425,9 +428,7 @@ def get_ink_projection(
     bins: int = 200,
     span: tuple[float, float] = (0.0, 1000.0),
 ) -> list[float]:
-    """
-    通过采样轮廓曲线段计算 x 或 y 方向墨迹投影密度（供拼字偏旁分界线查找使用）。
-    """
+    """通过采样轮廓曲线段计算 x 或 y 方向墨迹投影密度（供拼字偏旁分界线查找使用）。"""
     lo, hi = span
     if hi <= lo or bins <= 0:
         return [0.0] * max(bins, 1)
@@ -495,35 +496,3 @@ def get_ink_projection(
                 mark_seg(cur, start)
                 cur = start
     return hist
-
-
-def estimate_stroke_thickness(font: TTFont, glyph_names: Iterable[str]) -> list[float]:
-    """
-    通过 轮廓总面积 / (总周长 / 2) 估算每个汉字的平均笔画粗细（用于自动识别标准 vs 手写）。
-    """
-    estimates: list[float] = []
-    for gn in glyph_names:
-        p = glyph_to_path(font, gn)
-        if len(p) == 0:
-            continue
-        total_area = 0.0
-        total_perim = 0.0
-        for sub in p.contours:
-            total_area += _approx_contour_area(sub)
-            cur = None
-            start = None
-            for verb, pts in sub:
-                if verb == pathops.PathVerb.MOVE:
-                    cur = pts[0]
-                    start = pts[0]
-                elif verb in (pathops.PathVerb.LINE, pathops.PathVerb.QUAD, pathops.PathVerb.CUBIC) and cur is not None:
-                    end = pts[-1]
-                    total_perim += math.hypot(end[0] - cur[0], end[1] - cur[1])
-                    cur = end
-                elif verb == pathops.PathVerb.CLOSE and cur is not None and start is not None:
-                    total_perim += math.hypot(start[0] - cur[0], start[1] - cur[1])
-                    cur = start
-        if total_perim > 50.0 and abs(total_area) > 100.0:
-            thickness = abs(total_area) / (total_perim * 0.5)
-            estimates.append(thickness)
-    return estimates

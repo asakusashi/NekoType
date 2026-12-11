@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
 PyInstaller 跨平台打包配置（macOS .app / Windows 免安装单目录可执行包）
-野猫修字台（NekoType）— 咲良田的野猫汉化组制作
+野猫拼字台（NekoType）— 咲良田的野猫汉化组制作
 """
 import sys
 from pathlib import Path
@@ -16,12 +16,11 @@ datas = [
 
 hiddenimports = [
     "fontTools.ttLib.tables._g_l_y_f",
+    "fontTools.ttLib.tables._h_m_t_x",
     "fontTools.ttLib.tables._v_h_e_a",
     "fontTools.ttLib.tables._v_m_t_x",
-    "fontTools.ttLib.tables.G_S_U_B_",
-    "fontTools.ttLib.tables.G_P_O_S_",
-    "fontTools.otlLib.builder",
-    "uharfbuzz",
+    "fontTools.ttLib.tables._h_d_m_x",
+    "fontTools.ttLib.tables.L_T_S_H_",
     "pathops",
     "webview",
 ]
@@ -40,7 +39,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "numpy", "scipy", "PIL"],
+    excludes=["tkinter", "matplotlib", "numpy", "scipy", "PIL", "uharfbuzz"],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
@@ -81,10 +80,10 @@ if sys.platform == "darwin":
         icon=None,
         bundle_identifier="org.sakurada.nekotype",
         info_plist={
-            "CFBundleDisplayName": "野猫修字台",
+            "CFBundleDisplayName": "野猫拼字台",
             "CFBundleName": "NekoType",
-            "CFBundleShortVersionString": "0.1.0",
-            "CFBundleVersion": "0.1.0",
+            "CFBundleShortVersionString": "0.2.0",
+            "CFBundleVersion": "0.2.0",
             "NSHighResolutionCapable": True,
             "CFBundleDocumentTypes": [
                 {

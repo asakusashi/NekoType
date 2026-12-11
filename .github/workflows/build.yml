@@ -2,8 +2,13 @@ name: Build NekoType (macOS & Windows)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -11,23 +16,46 @@ permissions:
 
 jobs:
   test:
-    name: Run Core Tests
+    name: Run Core Tests & Release Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install core engine deps
+      - name: Install core engine & test deps
         run: |
           python -m pip install --upgrade pip
-          pip install fonttools uharfbuzz skia-pathops
+          pip install fonttools skia-pathops uharfbuzz
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Run release_check smoke test on demo font
+        run: |
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from nekotype.core.demo_font import get_demo_font_bytes
+          from nekotype.core.project import FontProject
+          from tools.release_check import run_release_check
+
+          with tempfile.TemporaryDirectory() as tmp:
+              orig = Path(tmp) / "demo.ttf"
+              out = Path(tmp) / "demo_out.ttf"
+              orig.write_bytes(get_demo_font_bytes())
+              proj = FontProject()
+              proj.load_font_file(orig)
+              proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+              b, _, _ = proj.export_ttf_bytes(rename_enabled=True, bump_mode="minor")
+              out.write_bytes(b)
+              res = run_release_check(orig, out, renamed=True, stitched_chars=["姐"], strict=False)
+              assert res["ok"], res
+              print("Release smoke check PASS:", res["sha256"])
+          PY
 
   build:
     name: Build ${{ matrix.label }}
     needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -81,8 +109,8 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            **野猫修字台（NekoType）** 预编译免安装版
-            > 咲良田的野猫汉化组制作
+            **野猫拼字台（NekoType）** 预编译免安装版
+            > 咲良田的野猫汉化组制作 · 用字体自己的偏旁补缺字（最小侵入 TTF 拼字工具）
 
             - **macOS (Apple Silicon)**：解压 `NekoType-macOS-arm64.zip` 后打开 `NekoType.app`（首次若提示未签名，在「右键 → 打开」或系统设置「隐私与安全性」中放行即可）。
             - **Windows (x64)**：解压 `NekoType-Windows-x64.zip` 后双击 `NekoType.exe`（需系统自带 Edge WebView2）。

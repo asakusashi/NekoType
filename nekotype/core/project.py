@@ -1,10 +1,10 @@
 """
-共用字体工程管理器（project）
-- 持有原 TTF 字节流与当前配方（Recipe）
-- 按需构建整修后的 TTF（内存 BytesIO 缓存，改配方自动失效重建）
-- 支持一键修复单项 / 按当前规则全部修复
-- 支持导出改名 + 递增版本号的 TTF（避开 Photoshop 字体缓存）与配方 JSON
-- 支持配方重放与冲突检测
+拼字台工程管理器（project）
+- 持有原 TTF 字节流（只读）与当前拼字记录（stitches）
+- 仅在内存中构建新增字形（绝不修改原字体任何已有表与字形）
+- 导出前强制运行 verify_untouched 自检，通过才允许导出
+- 支持可选的发版改名开关（严格遵循 OpenType/macOS/Windows/PS 规则）
+- 支持撤销/重做栈与批量确认
 """
 
 from __future__ import annotations
@@ -19,21 +19,18 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.ttLib import TTFont
 
 from nekotype import APP_CREDIT, APP_EN_NAME, APP_NAME, APP_VERSION
-from nekotype.core.audit import detect_font_style, get_font_basic_info, run_audit
-from nekotype.core.ligatures import apply_ligatures, build_ligatures_preview_data
-from nekotype.core.ot_builder import apply_gpos_updates, apply_gsub_updates
-from nekotype.core.punctuation import apply_punctuation, build_punctuation_grid_data
+from nekotype.core.demo_font import get_demo_font_bytes
+from nekotype.core.glyph_ops import get_glyph_bounds, get_path_bounds
 from nekotype.core.recipe import (
-    apply_profile_defaults,
     detect_replay_conflicts,
     make_default_recipe,
     normalize_recipe,
+    normalize_stitch_spec,
 )
-from nekotype.core.ruler import load_default_ruler, measure_custom_ruler
-from nekotype.core.shaper import build_comparison_sheet_svg, shape_text_svg_data
 from nekotype.core.stitcher import (
     apply_stitches,
     compose_stitched_path,
@@ -41,399 +38,280 @@ from nekotype.core.stitcher import (
     generate_candidates,
     inspect_donor_contours,
 )
-from nekotype.core.vmetrics import (
-    apply_vertical_metrics,
-    build_vertical_gpos_data,
-    compute_vert_origin_y,
-)
+from nekotype.core.verify import verify_untouched
+
+RBIBI_STYLES = {"Regular", "Italic", "Bold", "Bold Italic"}
+REFERENCE_CONTRAST_CHARS = "永国的明好是我在有"
 
 
-def _ascii_postscript_name(text: str, version_num: int) -> str:
-    """构造符合 OpenType 规范的 PostScript 名（仅允许 ASCII 字母/数字/连字符，≤63 字节）。"""
+def _ascii_slug(text: str, fallback: str = "NekoFont") -> str:
     parts = re.findall(r"[A-Za-z0-9]+", text)
-    base = "".join(parts)
+    joined = "".join(parts)
+    return joined or fallback
+
+
+def _make_postscript_name(clean_base: str, new_rev: float, style: str) -> str:
+    """构造纯 ASCII 且 <= 29 字符的 PostScript 名（ID 6）。"""
+    style_map = {
+        "Regular": "Reg",
+        "Italic": "Ital",
+        "Bold": "Bold",
+        "Bold Italic": "BdIt",
+    }
+    style_tag = style_map.get(style, _ascii_slug(style, "Reg")[:5])
+    rev_tag = f"v{int(round(new_rev * 1000))}"
+    suffix = f"-{style_tag}-{rev_tag}"
+    base = _ascii_slug(clean_base, "")
     if not base:
-        base = "NekoTypeFont"
-    suffix = f"-NKv{version_num}"
-    return (base[: 63 - len(suffix)] + suffix)
+        h4 = hashlib.md5(clean_base.encode("utf-8")).hexdigest()[:4].upper()
+        base = f"Neko{h4}"
+    max_base = max(4, 29 - len(suffix))
+    return (base[:max_base] + suffix)[:29]
 
 
 def rename_font_for_export(
     font: TTFont,
     base_family: str,
-    suffix: str = "整修",
-    version_num: int = 1,
+    bump_mode: str = "minor",
     custom_family: str = "",
-) -> dict[str, str]:
+    include_credit: bool = False,
+) -> dict[str, Any]:
     """
-    更新 name 表与 head.fontRevision，避开 Photoshop / macOS / Windows 字体缓存。
-    例如：「Aa剪刀石头布」 -> 「Aa剪刀石头布（整修 v1）」
+    发版改名（仅在改名开关打开时调用）：
+    1. 删除所有日文记录（langID == 1041 / 0x0411）
+    2. 写入 Windows 3/1/1033（含中文族名时同时写 3/1/2052）与 Mac 1/0/0 两套记录
+    3. PostScript 名（ID 6）纯 ASCII 且 <= 29 字符
+    4. 标准 RBIBI 字重（Regular/Italic/Bold/Bold Italic）不写 ID 16/17
+    5. 版本号同步更新 head.fontRevision、ID 3、ID 5（minor +0.001 / major +0.1）
+    6. ID 10 署名默认不写，仅 include_credit=True 时写入
     """
-    if custom_family.strip():
-        new_family = custom_family.strip()
-    else:
-        clean_base = re.sub(r"[（(]\s*整修\s*v?\d+\s*[）)]$", "", base_family).strip()
-        tag = suffix.strip() or "整修"
-        new_family = f"{clean_base}（{tag} v{version_num}）"
-
-    subfamily = "Regular"
-    full_name = new_family
-    tag_hash = int(hashlib.md5(new_family.encode("utf-8")).hexdigest()[:4], 16) % 997
-    ps_name = _ascii_postscript_name(base_family + f"{tag_hash}", version_num)
-    ver_str = f"Version {version_num}.000;NekoType {APP_VERSION}"
-    unique_id = f"{ps_name};{version_num}.000;{APP_EN_NAME}"
-    credit_note = f"Modified by {APP_EN_NAME} ({APP_CREDIT})"
+    orig_rev = float(font["head"].fontRevision)
+    delta = 0.1 if bump_mode == "major" else 0.001
+    new_rev = round(orig_rev + delta, 3)
+    ver_num_str = f"{new_rev:.3f}"
 
     name_tbl = font["name"]
-    # 移除可能导致 PS 认回旧字体的 ID 1, 2, 3, 4, 5, 6, 16, 17, 18, 21, 22
-    replace_ids = {1, 2, 3, 4, 5, 6, 16, 17, 18}
-    name_tbl.names = [r for r in name_tbl.names if r.nameID not in replace_ids]
+    # 读取原字重
+    orig_sub_rec = (
+        name_tbl.getName(17, 3, 1, 0x0409)
+        or name_tbl.getName(2, 3, 1, 0x0409)
+        or name_tbl.getName(2, 1, 0, 0)
+    )
+    subfamily = orig_sub_rec.toUnicode().strip() if orig_sub_rec else "Regular"
+    if not subfamily:
+        subfamily = "Regular"
 
-    # 写入 Windows Unicode BMP（简体中文 0x0804 + 英文 0x0409）
-    for lang_id in (0x0409, 0x0804):
+    clean_base = re.sub(r"\s+v\d+\.\d+$", "", base_family).strip()
+    clean_base = re.sub(r"[（(]\s*(?:整修|拼字)\s*v?[\d.]+\s*[）)]$", "", clean_base).strip()
+    clean_base = clean_base or "NekoType"
+
+    if custom_family.strip():
+        new_family = custom_family.strip()
+        ps_base = re.sub(r"\s+v\d+\.\d+$", "", new_family).strip() or clean_base
+    else:
+        new_family = f"{clean_base} v{ver_num_str}"
+        ps_base = clean_base
+
+    ps_name = _make_postscript_name(ps_base, new_rev, subfamily)
+    ver_str = f"Version {ver_num_str}"
+    unique_id = f"{ver_num_str};NKTY;{ps_name}"
+    full_name = new_family if subfamily == "Regular" else f"{new_family} {subfamily}"
+
+    # 1. 清除日文记录 1041 与待替换 ID 1~6, 16~18
+    replace_ids = {1, 2, 3, 4, 5, 6, 16, 17, 18}
+    name_tbl.names = [
+        r for r in name_tbl.names
+        if r.langID != 0x0411 and r.nameID not in replace_ids
+    ]
+
+    is_rbibi = subfamily in RBIBI_STYLES
+
+    # 2. Windows 3/1/1033（主记录）
+    langs = [0x0409]
+    if any(ord(ch) > 127 for ch in new_family):
+        langs.append(0x0804)
+    for lang_id in langs:
         name_tbl.setName(new_family, 1, 3, 1, lang_id)
         name_tbl.setName(subfamily, 2, 3, 1, lang_id)
         name_tbl.setName(unique_id, 3, 3, 1, lang_id)
         name_tbl.setName(full_name, 4, 3, 1, lang_id)
         name_tbl.setName(ver_str, 5, 3, 1, lang_id)
         name_tbl.setName(ps_name, 6, 3, 1, lang_id)
-        name_tbl.setName(new_family, 16, 3, 1, lang_id)
-        name_tbl.setName(subfamily, 17, 3, 1, lang_id)
+        if not is_rbibi:
+            name_tbl.setName(new_family, 16, 3, 1, lang_id)
+            name_tbl.setName(subfamily, 17, 3, 1, lang_id)
 
-    # 写入 Mac Roman 英文兜底（ASCII 安全，避免老软件乱码）
-    ascii_fam = f"{_ascii_postscript_name(base_family, version_num)}"
-    name_tbl.setName(ascii_fam, 1, 1, 0, 0)
-    name_tbl.setName(subfamily, 2, 1, 0, 0)
+    # 3. Mac 1/0/0（纯 ASCII 安全兜底）
+    ascii_base = _ascii_slug(ps_base, "")
+    if not ascii_base:
+        h4 = hashlib.md5(new_family.encode("utf-8")).hexdigest()[:4].upper()
+        ascii_base = f"Neko{h4}"
+    mac_family = f"{ascii_base} v{ver_num_str}"
+    mac_full = mac_family if subfamily == "Regular" else f"{mac_family} {subfamily}"
+    mac_sub = subfamily if subfamily.isascii() else "Regular"
+
+    name_tbl.setName(mac_family, 1, 1, 0, 0)
+    name_tbl.setName(mac_sub, 2, 1, 0, 0)
     name_tbl.setName(unique_id, 3, 1, 0, 0)
-    name_tbl.setName(ascii_fam, 4, 1, 0, 0)
+    name_tbl.setName(mac_full, 4, 1, 0, 0)
     name_tbl.setName(ver_str, 5, 1, 0, 0)
     name_tbl.setName(ps_name, 6, 1, 0, 0)
+    if not is_rbibi:
+        name_tbl.setName(mac_family, 16, 1, 0, 0)
+        name_tbl.setName(mac_sub, 17, 1, 0, 0)
 
-    # 在 Description (ID 10) 追加工具署名
-    name_tbl.setName(credit_note, 10, 3, 1, 0x0409)
-    name_tbl.setName(f"由野猫修字台（{APP_EN_NAME}）整修 · {APP_CREDIT}", 10, 3, 1, 0x0804)
+    if include_credit:
+        name_tbl.setName(f"Stitched with {APP_EN_NAME} ({APP_CREDIT})", 10, 3, 1, 0x0409)
 
-    font["head"].fontRevision = float(version_num)
+    font["head"].fontRevision = new_rev
     return {
         "family": new_family,
+        "subfamily": subfamily,
         "ps_name": ps_name,
         "version": ver_str,
+        "font_revision": ver_num_str,
+        "orig_revision": f"{orig_rev:.3f}",
     }
 
 
-def _recalc_vhea_metrics(font: TTFont) -> None:
-    """重算 vhea 的 advanceHeightMax / minTopSideBearing / minBottomSideBearing / yMaxExtent。"""
-    if "vhea" not in font or "vmtx" not in font:
-        return
-    vh = font["vhea"]
-    vm = font["vmtx"].metrics
-    glyf = font["glyf"]
-    max_adv = 0
-    min_tsb = None
-    min_bsb = None
-    max_ext = None
-    for gn in font.getGlyphOrder():
-        adv, tsb = vm.get(gn, (int(font["head"].unitsPerEm), 0))
-        if adv > max_adv:
-            max_adv = adv
-        g = glyf.get(gn)
-        if g is not None and g.numberOfContours != 0:
-            if not hasattr(g, "yMax"):
-                g.recalcBounds(glyf)
-            gh = int(getattr(g, "yMax", 0) - getattr(g, "yMin", 0))
-            bsb = adv - (tsb + gh)
-            ext = tsb + gh
-            min_tsb = tsb if min_tsb is None else min(min_tsb, tsb)
-            min_bsb = bsb if min_bsb is None else min(min_bsb, bsb)
-            max_ext = ext if max_ext is None else max(max_ext, ext)
-    vh.advanceHeightMax = max(1, max_adv)
-    vh.minTopSideBearing = int(min_tsb or 0)
-    vh.minBottomSideBearing = int(min_bsb or 0)
-    vh.yMaxExtent = int(max_ext or max_adv)
-    vh.numberOfVMetrics = len(font.getGlyphOrder())
+def get_font_basic_info(font: TTFont, file_name: str = "", font_bytes: bytes = b"") -> dict[str, Any]:
+    """提取原字体基础元信息（只读）。"""
+    upem = int(font["head"].unitsPerEm)
+    cmap = font.getBestCmap() or {}
+    cjk_count = sum(1 for cp in cmap if 0x4E00 <= cp <= 0x9FFF)
+    name_tbl = font["name"]
+
+    def best_name(nid: int) -> str:
+        for lang in (0x0804, 0x0404, 0x0411, 0x0409):
+            rec = name_tbl.getName(nid, 3, 1, lang)
+            if rec:
+                return rec.toUnicode().strip()
+        for r in name_tbl.names:
+            if r.nameID == nid:
+                try:
+                    return r.toUnicode().strip()
+                except Exception:
+                    pass
+        return ""
+
+    family = best_name(16) or best_name(1) or file_name.rsplit(".", 1)[0]
+    subfamily = best_name(17) or best_name(2) or "Regular"
+    ps_name = best_name(6)
+    rev = float(font["head"].fontRevision)
+    version_str = best_name(5) or f"Version {rev:.3f}"
+    full_sha = hashlib.sha256(font_bytes).hexdigest() if font_bytes else ""
+
+    return {
+        "file_name": file_name,
+        "family": family,
+        "subfamily": subfamily,
+        "ps_name": ps_name,
+        "version": version_str,
+        "font_revision": f"{rev:.3f}",
+        "upem": upem,
+        "num_glyphs": len(font.getGlyphOrder()),
+        "cmap_count": len(cmap),
+        "cjk_basic_count": cjk_count,
+        "has_vmtx": "vmtx" in font and "vhea" in font,
+        "has_hdmx": "hdmx" in font,
+        "has_ltsh": "LTSH" in font,
+        "font_hash": full_sha[:16],
+        "sha256": full_sha,
+    }
+
+
+def _glyph_svg_d(font: TTFont, glyph_name: str) -> str:
+    gs = font.getGlyphSet()
+    if glyph_name not in gs:
+        return ""
+    pen = SVGPathPen(gs)
+    gs[glyph_name].draw(pen)
+    return pen.getCommands()
 
 
 class FontProject:
-    """当前打开的字体工程（线程安全）。"""
+    """当前打开的字体拼字工程（线程安全）。"""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self.ruler: dict[str, Any] = load_default_ruler()
         self.orig_bytes: bytes | None = None
         self.orig_path: str = ""
         self.file_name: str = ""
+        self.is_demo: bool = False
         self._orig_font: TTFont | None = None
         self._orig_order: list[str] = []
         self.basic_info: dict[str, Any] | None = None
-        self.style_info: dict[str, Any] | None = None
-        self.recipe: dict[str, Any] = make_default_recipe("standard")
+        self.recipe: dict[str, Any] = make_default_recipe()
         self.conflicts: list[dict[str, Any]] = []
-
-        # 修改后字体缓存
-        self._dirty: bool = True
-        self._mod_font: TTFont | None = None
-        self._mod_bytes: bytes | None = None
-        self._mod_order: list[str] = []
-        self._build_stats: dict[str, Any] = {}
-        self._vert_origin_y: float = 880.0
-        self._vert_origin_info: dict[str, Any] = {}
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+        self._dirty_since_export: bool = False
         self._revision: int = 0
 
     @property
     def loaded(self) -> bool:
         return self.orig_bytes is not None and self._orig_font is not None
 
-    def load_font_bytes(self, data: bytes, file_name: str, source_path: str = "") -> dict[str, Any]:
+    def load_font_bytes(
+        self,
+        data: bytes,
+        file_name: str,
+        source_path: str = "",
+        is_demo: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
-            font = TTFont(io.BytesIO(data))
-            if "glyf" not in font:
-                raise ValueError("当前版本仅支持 TrueType（.ttf）轮廓字体，暂不支持 CFF（.otf）。")
+            try:
+                font = TTFont(io.BytesIO(data), recalcTimestamp=False, recalcBBoxes=False)
+            except Exception as exc:
+                raise ValueError(
+                    f"无法识别该字体文件（{exc}）。请确认它是未损坏的 TrueType（.ttf）字体。"
+                ) from exc
+            if "CFF " in font or "CFF2" in font or "glyf" not in font:
+                raise ValueError(
+                    "检测到 OpenType/CFF（.otf）或非 TrueType 轮廓字体。NekoType 仅支持 .ttf（glyf 轮廓）以避免轮廓重转失真；请先用 otf2ttf / FontForge 转存为 .ttf 后再拖入。"
+                )
             self.orig_bytes = data
             self.file_name = file_name
             self.orig_path = source_path
+            self.is_demo = is_demo
             self._orig_font = font
             self._orig_order = list(font.getGlyphOrder())
-            self.basic_info = get_font_basic_info(font, file_name=file_name)
-            self.style_info = detect_font_style(font)
-            rec_profile = self.style_info["recommended"]
-            self.recipe = make_default_recipe(rec_profile, font_name=self.basic_info["family"])
+            self.basic_info = get_font_basic_info(font, file_name=file_name, font_bytes=data)
+            self.recipe = make_default_recipe(
+                font_name=self.basic_info["family"],
+                font_hash=self.basic_info["font_hash"],
+            )
             self.conflicts = []
-            self._invalidate()
+            self._undo_stack = []
+            self._redo_stack = []
+            self._dirty_since_export = False
+            self._revision += 1
             return self.get_state_summary()
 
     def load_font_file(self, path: str | Path) -> dict[str, Any]:
         p = Path(path).expanduser().resolve()
         if not p.is_file():
-            raise FileNotFoundError(f"找不到字体文件：{p}")
+            raise FileNotFoundError(f"找不到字体文件：{p}。请检查文件是否已被移动或删除。")
+        if p.suffix.lower() == ".otf":
+            raise ValueError(
+                "暂不支持直接打开 .otf（CFF 轮廓）字体。请先将字体转换为 .ttf（TrueType 轮廓）后再试。"
+            )
         data = p.read_bytes()
-        return self.load_font_bytes(data, p.name, source_path=str(p))
+        return self.load_font_bytes(data, p.name, source_path=str(p), is_demo=False)
 
-    def load_custom_ruler(self, path: str | Path) -> dict[str, Any]:
-        with self._lock:
-            p = Path(path).expanduser().resolve()
-            self.ruler = measure_custom_ruler(p)
-            self._invalidate()
-            return {"name": self.ruler["name"], "source": self.ruler["source"]}
-
-    def reset_default_ruler(self) -> dict[str, Any]:
-        with self._lock:
-            self.ruler = load_default_ruler()
-            self._invalidate()
-            return {"name": self.ruler["name"], "source": self.ruler["source"]}
-
-    def _invalidate(self) -> None:
-        self._dirty = True
-        self._mod_font = None
-        self._mod_bytes = None
-        self._mod_order = []
-        self._revision += 1
+    def load_demo_font(self) -> dict[str, Any]:
+        data = get_demo_font_bytes()
+        return self.load_font_bytes(data, "NekoType-Demo.ttf", source_path="", is_demo=True)
 
     def _require_loaded(self) -> None:
         if not self.loaded:
-            raise RuntimeError("请先载入一个 TTF 字体文件。")
+            raise RuntimeError("请先拖入或打开一个 .ttf 字体文件（也可点击「试一试示例字体」）。")
 
-    def update_recipe(self, patch: dict[str, Any], replace: bool = False) -> dict[str, Any]:
-        with self._lock:
-            self._require_loaded()
-            if replace:
-                self.recipe = normalize_recipe(patch)
-            else:
-                merged = copy.deepcopy(self.recipe)
-                self._deep_patch(merged, patch)
-                self.recipe = normalize_recipe(merged)
-            self._invalidate()
-            return self.recipe
-
-    def switch_profile(self, profile: str, keep_user_work: bool = True) -> dict[str, Any]:
-        with self._lock:
-            self._require_loaded()
-            self.recipe = apply_profile_defaults(self.recipe, profile, keep_user_work=keep_user_work)
-            self._invalidate()
-            return self.recipe
-
-    def load_recipe_json(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """载入外部配方 JSON 并检测重放冲突。"""
-        with self._lock:
-            self._require_loaded()
-            assert self._orig_font is not None
-            norm = normalize_recipe(raw)
-            self.conflicts = detect_replay_conflicts(self._orig_font, norm)
-            self.recipe = norm
-            self._invalidate()
-            return {
-                "recipe": self.recipe,
-                "conflicts": self.conflicts,
-            }
-
-    def quick_fix(self, action: str) -> dict[str, Any]:
-        """响应体检页的单项「一键修复」或「按当前规则全部修复」。"""
-        with self._lock:
-            self._require_loaded()
-            r = copy.deepcopy(self.recipe)
-            if action == "all":
-                r["vmetrics"]["enabled"] = True
-                r["vmetrics"]["fix_tsb"] = True
-                r["vmetrics"]["fix_vhea_sign"] = True
-                r["vmetrics"]["fix_blank_advance"] = True
-                r["vmetrics"]["punct_squeeze_enabled"] = True
-                r["punctuation"]["enabled"] = True
-                r["punctuation"]["fix_horizontal"] = True
-                r["punctuation"]["fix_vertical"] = True
-                r["punctuation"]["wire_existing_vert"] = True
-                r["punctuation"]["generate_missing_vert"] = True
-                r["ligatures"]["enabled"] = True
-                r["ligatures"]["exclaim_enabled"] = True
-                r["ligatures"]["long_wave"] = True
-            elif action == "fix_vmetrics":
-                r["vmetrics"]["enabled"] = True
-                r["vmetrics"]["fix_tsb"] = True
-                r["vmetrics"]["fix_vhea_sign"] = True
-                r["vmetrics"]["fix_blank_advance"] = True
-                r["vmetrics"]["punct_squeeze_enabled"] = True
-            elif action == "fix_h_linegap":
-                r["vmetrics"]["enabled"] = True
-                r["vmetrics"]["fix_h_linegap"] = True
-                r["vmetrics"]["target_h_linegap"] = 0
-            elif action == "fix_punctuation":
-                r["punctuation"]["enabled"] = True
-                r["punctuation"]["fix_horizontal"] = True
-                r["punctuation"]["fix_vertical"] = True
-                r["punctuation"]["wire_existing_vert"] = True
-                r["punctuation"]["generate_missing_vert"] = True
-            elif action == "fix_ligatures":
-                r["ligatures"]["enabled"] = True
-                r["ligatures"]["exclaim_enabled"] = True
-                r["ligatures"]["long_wave"] = True
-            self.recipe = normalize_recipe(r)
-            self._invalidate()
-            self.ensure_built()
-            return self.get_audit_report()
-
-    @staticmethod
-    def _deep_patch(dst: dict[str, Any], src: dict[str, Any]) -> None:
-        for k, v in src.items():
-            if k in ("h_overrides", "v_overrides", "h_rotations", "v_rotations", "stitches") and isinstance(v, dict):
-                dst.setdefault(k, {})
-                for sk, sv in v.items():
-                    if sv is None:
-                        dst[k].pop(sk, None)
-                    else:
-                        dst[k][sk] = copy.deepcopy(sv)
-            elif k in dst and isinstance(dst[k], dict) and isinstance(v, dict):
-                FontProject._deep_patch(dst[k], v)
-            else:
-                dst[k] = copy.deepcopy(v)
-
-    def _build_font_instance(self, for_export: bool = False) -> tuple[TTFont, dict[str, Any]]:
-        """从原始字节流干净地执行整套整修流水线。"""
-        assert self.orig_bytes is not None
-        t0 = time.perf_counter()
-        font = TTFont(io.BytesIO(self.orig_bytes))
-        vm_cfg = self.recipe["vmetrics"]
-        p_cfg = self.recipe["punctuation"]
-        l_cfg = self.recipe["ligatures"]
-        stitches = self.recipe.get("stitches", {})
-        tol_1000 = int(self.recipe.get("tolerance", 20))
-        profile = self.recipe.get("profile", "standard")
-
-        # 0. 计算全局竖排原点 vertOriginY
-        baseline_mode = vm_cfg.get("baseline_mode", "mean_ink" if profile == "handwriting" else "standard_em")
-        vert_origin_y, vo_info = compute_vert_origin_y(font, baseline_mode=baseline_mode)
-
-        # 1. 先写入拼字补字（这样后续模块 1 统一 tsb 与 GPOS vpal 会自动覆盖新字！）
-        stitch_stats = apply_stitches(font, stitches, vert_origin_y=vert_origin_y)
-
-        # 2. 模块 2：横排/竖排标点处理（先生成 vert 映射与新竖排字形）
-        vert_map, punct_stats = apply_punctuation(
-            font,
-            self.ruler,
-            p_cfg,
-            tolerance_1000=tol_1000,
-            vert_origin_y=vert_origin_y,
-            profile=profile,
-        )
-
-        # 3. 模块 3：连字 dlig + 可选 ss01（长波浪/破折号/省略号的竖排变体同步写进 vert_map）
-        ss01_map, dlig_map, dlig_post_vert, lig_stats = apply_ligatures(
-            font,
-            l_cfg,
-            vert_map=vert_map,
-            vert_origin_y=vert_origin_y,
-        )
-
-        # 4. 统一编译 GSUB（严格保证 ss01 -> dlig -> vert 顺序）
-        need_gsub = p_cfg.get("enabled") or l_cfg.get("enabled")
-        gsub_counts = {"ss01": 0, "dlig": 0, "vert": 0}
-        if need_gsub:
-            gsub_counts = apply_gsub_updates(
-                font,
-                ss01_map=ss01_map if l_cfg.get("enabled") else None,
-                dlig_map=dlig_map if l_cfg.get("enabled") else None,
-                vert_map=vert_map if (p_cfg.get("enabled") or l_cfg.get("enabled")) else None,
-                dlig_post_vert_map=dlig_post_vert if l_cfg.get("enabled") else None,
-            )
-
-        # 5. 模块 1：竖排度量（含所有新生成的标点/连字/拼字字形的统一 tsb）
-        vmetrics_stats = apply_vertical_metrics(font, vm_cfg, vert_origin_y=vert_origin_y)
-
-        # 6. 编译 GPOS（vpal / vhal / vkrn）
-        vpal_map, vhal_map, vkrn_pairs = build_vertical_gpos_data(
-            font,
-            vm_cfg,
-            vert_map=vert_map,
-            vert_origin_y=vert_origin_y,
-        )
-        gpos_counts = apply_gpos_updates(
-            font,
-            vpal_map=vpal_map,
-            vhal_map=vhal_map,
-            vkrn_pairs=vkrn_pairs,
-        )
-
-        _recalc_vhea_metrics(font)
-
-        export_names = None
-        if for_export:
-            exp = self.recipe.get("export", {})
-            base_fam = (self.basic_info or {}).get("family", "NekoTypeFont")
-            export_names = rename_font_for_export(
-                font,
-                base_family=base_fam,
-                suffix=exp.get("name_suffix", "整修"),
-                version_num=int(exp.get("version_num", 1)),
-                custom_family=exp.get("custom_family_name", ""),
-            )
-
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        stats = {
-            "elapsed_ms": elapsed_ms,
-            "vert_origin": vo_info,
-            "stitches": stitch_stats,
-            "punctuation": punct_stats,
-            "ligatures": lig_stats,
-            "vmetrics": vmetrics_stats,
-            "gsub": gsub_counts,
-            "gpos": gpos_counts,
-            "export_names": export_names,
-        }
-        return font, stats
-
-    def ensure_built(self) -> None:
-        with self._lock:
-            self._require_loaded()
-            if not self._dirty and self._mod_font is not None and self._mod_bytes is not None:
-                return
-            mod_font, stats = self._build_font_instance(for_export=False)
-            buf = io.BytesIO()
-            mod_font.save(buf)
-            self._mod_bytes = buf.getvalue()
-            # 直接保留内存 TTFont 与 glyphOrder
-            self._mod_font = mod_font
-            self._mod_order = list(mod_font.getGlyphOrder())
-            self._build_stats = stats
-            self._vert_origin_y = float(stats["vert_origin"]["vert_origin_y"])
-            self._vert_origin_info = stats["vert_origin"]
-            self._dirty = False
+    def _push_undo(self) -> None:
+        self._undo_stack.append(copy.deepcopy(self.recipe["stitches"]))
+        if len(self._undo_stack) > 80:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
 
     def get_state_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -445,112 +323,30 @@ class FontProject:
                     "credit": APP_CREDIT,
                 },
                 "loaded": self.loaded,
+                "is_demo": self.is_demo,
                 "file_name": self.file_name,
+                "orig_path": self.orig_path,
                 "basic": self.basic_info,
-                "style": self.style_info,
-                "ruler": {"name": self.ruler["name"], "source": self.ruler.get("source", "")},
                 "recipe": self.recipe,
                 "conflicts": self.conflicts,
+                "can_undo": len(self._undo_stack) > 0,
+                "can_redo": len(self._redo_stack) > 0,
+                "dirty": self._dirty_since_export,
                 "revision": self._revision,
             }
 
-    def get_audit_report(self) -> dict[str, Any]:
+    def scan_text(self, text: str) -> list[dict[str, Any]]:
         with self._lock:
             self._require_loaded()
             assert self._orig_font is not None
-            self.ensure_built()
-            assert self._mod_font is not None
-            tol = int(self.recipe.get("tolerance", 20))
-            profile = self.recipe.get("profile", "standard")
-            before = run_audit(self._orig_font, self.ruler, tol, profile, self.file_name)
-            after = run_audit(self._mod_font, self.ruler, tol, profile, self.file_name)
-            return {
-                "before": before,
-                "after": after,
-                "build_stats": self._build_stats,
-                "recipe_profile": profile,
-                "tolerance": tol,
-            }
-
-    def get_preview(
-        self,
-        text: str,
-        direction: str = "ttb",
-        features: dict[str, bool] | None = None,
-    ) -> dict[str, Any]:
-        with self._lock:
-            self._require_loaded()
-            self.ensure_built()
-            assert self.orig_bytes is not None and self._mod_bytes is not None and self.basic_info is not None
-            upem = int(self.basic_info["upem"])
-            orig_data = shape_text_svg_data(
-                self.orig_bytes,
-                self._orig_order,
-                upem,
-                0.88 * upem,
-                text,
-                direction=direction,
-                features=features,
-            )
-            mod_data = shape_text_svg_data(
-                self._mod_bytes,
-                self._mod_order,
-                upem,
-                self._vert_origin_y,
-                text,
-                direction=direction,
-                features=features,
-            )
-            return {
-                "direction": direction,
-                "upem": upem,
-                "vert_origin": self._vert_origin_info,
-                "build_stats": self._build_stats,
-                "orig": orig_data,
-                "mod": mod_data,
-            }
-
-    def get_punctuation_grid(self, mode: str = "v") -> dict[str, Any]:
-        with self._lock:
-            self._require_loaded()
-            self.ensure_built()
-            assert self._orig_font is not None and self._mod_font is not None
-            return build_punctuation_grid_data(
-                self._orig_font,
-                self._mod_font,
-                self.ruler,
-                self.recipe,
-                self._vert_origin_y,
-                mode=mode,
-            )
-
-    def get_ligatures_preview(self) -> dict[str, Any]:
-        with self._lock:
-            self._require_loaded()
-            self.ensure_built()
-            assert self._mod_font is not None
-            return build_ligatures_preview_data(self._mod_font, self.recipe, self._vert_origin_y)
+            stitched = set(self.recipe.get("stitches", {}).keys())
+            return extract_missing_from_text(self._orig_font, text, already_stitched=stitched)
 
     def stitch_candidates(self, char: str, ids_override: str | None = None) -> dict[str, Any]:
         with self._lock:
             self._require_loaded()
             assert self._orig_font is not None
-            return generate_candidates(
-                self._orig_font,
-                char,
-                ids_override=ids_override,
-                profile=self.recipe.get("profile", "standard"),
-            )
-
-    def stitch_preview(self, spec: dict[str, Any], do_union: bool = False) -> dict[str, Any]:
-        with self._lock:
-            self._require_loaded()
-            assert self._orig_font is not None
-            _, info = compose_stitched_path(self._orig_font, spec, do_union=do_union)
-            info["upem"] = int(self._orig_font["head"].unitsPerEm)
-            info["em_top"] = round(self._vert_origin_y, 1)
-            info["em_bottom"] = round(self._vert_origin_y - info["upem"], 1)
-            return info
+            return generate_candidates(self._orig_font, char, ids_override=ids_override)
 
     def stitch_donor_contours(self, donor_char: str, op: str = "⿰") -> dict[str, Any]:
         with self._lock:
@@ -558,86 +354,301 @@ class FontProject:
             assert self._orig_font is not None
             return inspect_donor_contours(self._orig_font, donor_char, op=op)
 
-    def stitch_save(self, target_char: str, spec: dict[str, Any]) -> dict[str, Any]:
+    def stitch_preview(
+        self,
+        spec: dict[str, Any],
+        target_char: str = "",
+        sample_text: str = "",
+    ) -> dict[str, Any]:
+        """预览不做布尔并集；同时返回同字体常用字对比与台词横/竖排预览。"""
+        with self._lock:
+            self._require_loaded()
+            assert self._orig_font is not None
+            font = self._orig_font
+            upem = int(font["head"].unitsPerEm)
+            em_top = round(0.88 * upem, 1)
+            em_bottom = round(em_top - upem, 1)
+
+            norm_spec = normalize_stitch_spec(spec)
+            _, info = compose_stitched_path(font, norm_spec, do_union=False)
+            info["upem"] = upem
+            info["em_top"] = em_top
+            info["em_bottom"] = em_bottom
+
+            # 同字体常用对照字
+            cmap = font.getBestCmap() or {}
+            ref_glyphs: list[dict[str, Any]] = []
+            for ch in REFERENCE_CONTRAST_CHARS:
+                if ch == target_char or ord(ch) not in cmap:
+                    continue
+                gn = cmap[ord(ch)]
+                d = _glyph_svg_d(font, gn)
+                if d:
+                    ref_glyphs.append({"char": ch, "svg_d": d})
+                if len(ref_glyphs) >= 3:
+                    break
+            info["contrast_chars"] = ref_glyphs
+
+            # 放进台词里看（横排/竖排共用渲染字符序列）
+            line = (sample_text or "").strip()
+            if not line:
+                avail = [c for c in "他说的字很明白" if ord(c) in cmap]
+                prefix = "".join(avail[:2]) or "测试"
+                suffix = "".join(avail[2:4]) or "！"
+                line = f"{prefix}{target_char or '？'}{suffix}"
+            elif target_char and target_char not in line:
+                line = line[:3] + target_char + line[3:6]
+
+            line_glyphs: list[dict[str, Any]] = []
+            hmtx = font["hmtx"].metrics
+            for ch in line[:12]:
+                if ch == target_char and info.get("ok"):
+                    line_glyphs.append({
+                        "char": ch,
+                        "is_target": True,
+                        "svg_a": info["svg_a"],
+                        "svg_b": info["svg_b"],
+                        "svg_d": "",
+                        "aw": upem,
+                    })
+                elif ord(ch) in cmap:
+                    gn = cmap[ord(ch)]
+                    aw = int(hmtx.get(gn, (upem, 0))[0])
+                    line_glyphs.append({
+                        "char": ch,
+                        "is_target": False,
+                        "svg_d": _glyph_svg_d(font, gn),
+                        "aw": aw,
+                    })
+                else:
+                    line_glyphs.append({
+                        "char": ch,
+                        "is_target": False,
+                        "svg_d": "",
+                        "missing": True,
+                        "aw": upem,
+                    })
+            info["sentence_glyphs"] = line_glyphs
+            return info
+
+    def confirm_stitch(self, target_char: str, spec: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             self._require_loaded()
             if len(target_char) != 1:
                 raise ValueError("目标字符必须为单个汉字。")
-            self.recipe.setdefault("stitches", {})[target_char] = copy.deepcopy(spec)
-            self._invalidate()
-            return {"char": target_char, "total_stitched": len(self.recipe["stitches"])}
+            self._push_undo()
+            self.recipe.setdefault("stitches", {})[target_char] = normalize_stitch_spec(spec)
+            self._dirty_since_export = True
+            self._revision += 1
+            return self.get_state_summary()
 
-    def stitch_delete(self, target_char: str) -> dict[str, Any]:
+    def confirm_batch(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """批量模式：为多个缺字一键应用候选（如第一名候选）。"""
         with self._lock:
             self._require_loaded()
-            self.recipe.get("stitches", {}).pop(target_char, None)
-            self._invalidate()
-            return {"char": target_char, "total_stitched": len(self.recipe.get("stitches", {}))}
+            if not items:
+                return self.get_state_summary()
+            self._push_undo()
+            stitches = self.recipe.setdefault("stitches", {})
+            added = 0
+            for item in items:
+                ch = str(item.get("char", "")).strip()
+                spec = item.get("spec")
+                if len(ch) == 1 and isinstance(spec, dict):
+                    stitches[ch] = normalize_stitch_spec(spec)
+                    added += 1
+            if added:
+                self._dirty_since_export = True
+                self._revision += 1
+            else:
+                self._undo_stack.pop()
+            return {**self.get_state_summary(), "batch_added": added}
 
-    def stitch_scan_text(self, text: str) -> list[dict[str, Any]]:
+    def delete_stitch(self, target_char: str) -> dict[str, Any]:
         with self._lock:
             self._require_loaded()
-            assert self._orig_font is not None
-            stitched = set(self.recipe.get("stitches", {}).keys())
-            return extract_missing_from_text(self._orig_font, text, already_stitched=stitched)
+            if target_char in self.recipe.get("stitches", {}):
+                self._push_undo()
+                self.recipe["stitches"].pop(target_char, None)
+                self._dirty_since_export = True
+                self._revision += 1
+            return self.get_state_summary()
 
-    def export_ttf_bytes(self) -> tuple[bytes, str, dict[str, Any]]:
+    def undo(self) -> dict[str, Any]:
         with self._lock:
             self._require_loaded()
-            exp_font, stats = self._build_font_instance(for_export=True)
-            buf = io.BytesIO()
-            exp_font.save(buf)
-            family = stats["export_names"]["family"]
-            safe_file = re.sub(r'[\\/:*?"<>|]+', "_", family).strip() + ".ttf"
-            return buf.getvalue(), safe_file, stats
+            if not self._undo_stack:
+                return self.get_state_summary()
+            self._redo_stack.append(copy.deepcopy(self.recipe.get("stitches", {})))
+            self.recipe["stitches"] = self._undo_stack.pop()
+            self._dirty_since_export = True
+            self._revision += 1
+            return self.get_state_summary()
+
+    def redo(self) -> dict[str, Any]:
+        with self._lock:
+            self._require_loaded()
+            if not self._redo_stack:
+                return self.get_state_summary()
+            self._undo_stack.append(copy.deepcopy(self.recipe.get("stitches", {})))
+            self.recipe["stitches"] = self._redo_stack.pop()
+            self._dirty_since_export = True
+            self._revision += 1
+            return self.get_state_summary()
+
+    def update_export_options(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._require_loaded()
+            exp = self.recipe.setdefault("export", {})
+            if "rename_enabled" in patch:
+                exp["rename_enabled"] = bool(patch["rename_enabled"])
+            if patch.get("bump_mode") in ("minor", "major"):
+                exp["bump_mode"] = patch["bump_mode"]
+            if isinstance(patch.get("custom_family_name"), str):
+                exp["custom_family_name"] = patch["custom_family_name"].strip()
+            if "include_credit" in patch:
+                exp["include_credit"] = bool(patch["include_credit"])
+            if "include_recipe_file" in patch:
+                exp["include_recipe_file"] = bool(patch["include_recipe_file"])
+            self._revision += 1
+            return self.recipe["export"]
+
+    def import_recipe_json(self, raw: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._require_loaded()
+            assert self._orig_font is not None and self.basic_info is not None
+            self._push_undo()
+            norm = normalize_recipe(
+                raw,
+                font_name=self.basic_info["family"],
+                font_hash=self.basic_info["font_hash"],
+            )
+            self.conflicts = detect_replay_conflicts(self._orig_font, norm)
+            self.recipe = norm
+            self._dirty_since_export = bool(norm.get("stitches"))
+            self._revision += 1
+            return {
+                **self.get_state_summary(),
+                "conflicts": self.conflicts,
+            }
+
+    def _build_export_bytes(
+        self,
+        rename_enabled: bool | None = None,
+        bump_mode: str | None = None,
+        custom_family: str | None = None,
+        include_credit: bool | None = None,
+    ) -> tuple[bytes, str, dict[str, Any]]:
+        """
+        最小侵入构建管线：
+        打开原字体（不重算时间戳/包围盒）→ 写入新增拼字 → 可选改名 → 保存 → verify_untouched 自检。
+        """
+        assert self.orig_bytes is not None and self.basic_info is not None
+        t0 = time.perf_counter()
+        exp_cfg = self.recipe.get("export", {})
+        do_rename = bool(exp_cfg.get("rename_enabled", False) if rename_enabled is None else rename_enabled)
+        b_mode = bump_mode if bump_mode in ("minor", "major") else exp_cfg.get("bump_mode", "minor")
+        c_fam = exp_cfg.get("custom_family_name", "") if custom_family is None else custom_family
+        credit_flag = bool(exp_cfg.get("include_credit", False) if include_credit is None else include_credit)
+
+        font = TTFont(io.BytesIO(self.orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
+        stitch_stats = apply_stitches(font, self.recipe.get("stitches", {}))
+
+        export_names: dict[str, Any] | None = None
+        if do_rename:
+            export_names = rename_font_for_export(
+                font,
+                base_family=self.basic_info["family"],
+                bump_mode=b_mode,
+                custom_family=c_fam,
+                include_credit=credit_flag,
+            )
+
+        buf = io.BytesIO()
+        font.save(buf)
+        out_bytes = buf.getvalue()
+
+        verify_res = verify_untouched(
+            self.orig_bytes,
+            out_bytes,
+            added_glyphs=stitch_stats["added_glyphs"],
+            rename_enabled=do_rename,
+            replaced_codepoints=stitch_stats["replaced_codepoints"],
+        )
+        if not verify_res["ok"]:
+            raise RuntimeError("导出自检未通过，已拒绝导出：" + "；".join(verify_res["errors"]))
+
+        if export_names:
+            base_out = export_names["family"]
+        else:
+            stem = Path(self.file_name or "font.ttf").stem
+            base_out = f"{stem}_拼字"
+        safe_file = re.sub(r'[\\/:*?"<>|]+', "_", base_out).strip() + ".ttf"
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        stats = {
+            "elapsed_ms": elapsed_ms,
+            "applied": stitch_stats["applied"],
+            "skipped": stitch_stats["skipped"],
+            "added_glyphs": stitch_stats["added_glyphs"],
+            "rename_enabled": do_rename,
+            "export_names": export_names,
+            "orig_revision": self.basic_info["font_revision"],
+            "new_revision": export_names["font_revision"] if export_names else self.basic_info["font_revision"],
+            "file_name": safe_file,
+            "bytes": len(out_bytes),
+            "sha256": hashlib.sha256(out_bytes).hexdigest(),
+            "verify": verify_res,
+        }
+        return out_bytes, safe_file, stats
+
+    def get_export_preview(
+        self,
+        rename_enabled: bool | None = None,
+        bump_mode: str | None = None,
+        custom_family: str | None = None,
+        include_credit: bool | None = None,
+    ) -> dict[str, Any]:
+        """导出前确认清单（含真实自检结果，不落盘）。"""
+        with self._lock:
+            self._require_loaded()
+            _bytes, safe_file, stats = self._build_export_bytes(
+                rename_enabled=rename_enabled,
+                bump_mode=bump_mode,
+                custom_family=custom_family,
+                include_credit=include_credit,
+            )
+            return {
+                "file_name": safe_file,
+                **stats,
+            }
+
+    def export_ttf_bytes(
+        self,
+        rename_enabled: bool | None = None,
+        bump_mode: str | None = None,
+        custom_family: str | None = None,
+        include_credit: bool | None = None,
+    ) -> tuple[bytes, str, dict[str, Any]]:
+        with self._lock:
+            self._require_loaded()
+            out_bytes, safe_file, stats = self._build_export_bytes(
+                rename_enabled=rename_enabled,
+                bump_mode=bump_mode,
+                custom_family=custom_family,
+                include_credit=include_credit,
+            )
+            self._dirty_since_export = False
+            return out_bytes, safe_file, stats
 
     def export_recipe_bytes(self) -> tuple[bytes, str]:
         with self._lock:
             self._require_loaded()
-            exp = self.recipe.get("export", {})
-            base_fam = (self.basic_info or {}).get("family", "font")
-            ver = int(exp.get("version_num", 1))
-            safe = re.sub(r'[\\/:*?"<>|]+', "_", f"{base_fam}_整修v{ver}").strip() + ".nekotype.json"
+            assert self.basic_info is not None
+            base_fam = self.basic_info["family"] or "font"
+            safe = re.sub(r'[\\/:*?"<>|]+', "_", f"{base_fam}_拼字记录").strip() + ".nekotype.json"
             payload = copy.deepcopy(self.recipe)
             payload["credit"] = APP_CREDIT
             payload["app"] = f"{APP_EN_NAME} {APP_VERSION}"
             data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
             return data, safe
-
-    def export_comparison_svg(
-        self,
-        direction: str = "ttb",
-        features: dict[str, bool] | None = None,
-    ) -> str:
-        with self._lock:
-            self._require_loaded()
-            self.ensure_built()
-            assert self.orig_bytes is not None and self._mod_bytes is not None and self.basic_info is not None
-            exp = self.recipe.get("export", {})
-            ver = int(exp.get("version_num", 1))
-            suffix = exp.get("name_suffix", "整修")
-            title = f"{self.basic_info['family']}（{suffix} v{ver}）"
-            prof = "手写字体（宽松）" if self.recipe.get("profile") == "handwriting" else "标准字体"
-            prof += f" · 容差 {self.recipe.get('tolerance', 20)}u"
-            default_feats = {
-                "vert": direction == "ttb",
-                "dlig": True,
-                "ss01": bool(self.recipe.get("ligatures", {}).get("ss01_slanted_exclaim", False)),
-                "vpal": bool(self.recipe.get("vmetrics", {}).get("vpal_enabled", False)),
-                "vkrn": bool(self.recipe.get("vmetrics", {}).get("punct_squeeze_enabled", True)),
-            }
-            if features:
-                default_feats.update(features)
-            return build_comparison_sheet_svg(
-                orig_bytes=self.orig_bytes,
-                orig_order=self._orig_order,
-                mod_bytes=self._mod_bytes,
-                mod_order=self._mod_order,
-                upem=int(self.basic_info["upem"]),
-                vert_origin_y=self._vert_origin_y,
-                font_title=title,
-                profile_label=prof,
-                direction=direction,
-                stitched_chars=list(self.recipe.get("stitches", {}).keys()),
-                features=default_feats,
-            )

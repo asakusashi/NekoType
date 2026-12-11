@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import ast
+import io
+import os
+import unittest
+from pathlib import Path
+
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.areaPen import AreaPen
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+
+from nekotype.core.demo_font import get_demo_font_bytes
+from nekotype.core.project import FontProject
+from nekotype.core.verify import verify_sfnt_checksum, verify_untouched
+
+
+def _build_rich_synthetic_ttf(post_format: float = 2.0) -> bytes:
+    """构造带 vmtx/vhea、hdmx、LTSH、IVS(fmt14)、日文 name 1041 与 post 2.0/3.0 的测试 TTF。"""
+    base_bytes = get_demo_font_bytes()
+    font = TTFont(io.BytesIO(base_bytes), recalcTimestamp=False, recalcBBoxes=False)
+
+    # 补充一个非等宽来源字以测试 hmtx/vmtx 继承
+    hmtx = font["hmtx"].metrics
+    vmtx = font["vmtx"].metrics
+    cmap = font.getBestCmap() or {}
+    donor_gn = cmap[ord("妈")]
+    hmtx[donor_gn] = (960, hmtx[donor_gn][1])
+    vmtx[donor_gn] = (980, 125)
+
+    # 添加 IVS format 14
+    sub14 = CmapSubtable.newSubtable(14)
+    sub14.platformID = 0
+    sub14.platEncID = 5
+    sub14.language = 0
+    sub14.cmap = {}
+    sub14.uvsDict = {0xE0100: [(0x5417, None)]}
+    font["cmap"].tables.append(sub14)
+
+    # 添加 hdmx 与 LTSH
+    hdmx = newTable("hdmx")
+    hdmx.hdmx = {16: {gn: (15 if gn == donor_gn else 16) for gn in font.getGlyphOrder()}}
+    font["hdmx"] = hdmx
+
+    ltsh = newTable("LTSH")
+    ltsh.yPels = {gn: (12 if gn == donor_gn else 1) for gn in font.getGlyphOrder()}
+    font["LTSH"] = ltsh
+
+    # 添加日文 1041 name 记录
+    font["name"].setName("テストフォント", 1, 3, 1, 0x0411)
+    font["name"].setName("Regular", 2, 3, 1, 0x0411)
+
+    # 设置 post 格式
+    if post_format == 3.0:
+        font["post"].formatType = 3.0
+        font["post"].extraNames = []
+        font["post"].mapping = {}
+    else:
+        font["post"].formatType = 2.0
+
+    # 添加一个假的空表验证未修改（如 gasp）
+    gasp = newTable("gasp")
+    gasp.version = 1
+    gasp.gaspRange = {0xFFFF: 0x000F}
+    font["gasp"] = gasp
+
+    buf = io.BytesIO()
+    font.save(buf)
+    return buf.getvalue()
+
+
+class TestNekoTypeCore(unittest.TestCase):
+    def test_no_uharfbuzz_in_runtime_package(self) -> None:
+        """规范要求将 uharfbuzz 移出运行时依赖，仅保留为测试/验收依赖。"""
+        root = Path(__file__).resolve().parent.parent / "nekotype"
+        for py in root.rglob("*.py"):
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                    self.assertNotIn("uharfbuzz", names, f"{py} 不应导入 uharfbuzz")
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(node.module, "uharfbuzz", f"{py} 不应导入 uharfbuzz")
+
+    def test_daily_export_preserves_everything_and_inherits_metrics(self) -> None:
+        orig_bytes = _build_rich_synthetic_ttf(post_format=2.0)
+        proj = FontProject()
+        proj.load_font_bytes(orig_bytes, "rich.ttf")
+
+        res = proj.stitch_candidates("姐")
+        self.assertTrue(res["supported"])
+        self.assertGreater(len(res["candidates"]), 0)
+        self.assertLessEqual(len(res["candidates"]), 16)
+
+        # 指定以「妈」为来源 A，验证继承 hmtx=960, vmtx=(980, tsb公式), hdmx=15, LTSH=12
+        proj.confirm_stitch("姐", {
+            "op": "⿰",
+            "donor_a": "妈",
+            "donor_b": "且",
+            "whole_b": True,
+            "scale_a": 1.0,
+            "offset_a": 0.0,
+            "scale_b": 1.0,
+            "offset_b": 0.0,
+        })
+
+        out_bytes, fname, stats = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertTrue(fname.endswith("_拼字.ttf"))
+        self.assertTrue(stats["verify"]["ok"], stats["verify"]["errors"])
+        self.assertTrue(verify_sfnt_checksum(out_bytes)[0])
+
+        orig_f = TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
+        new_f = TTFont(io.BytesIO(out_bytes), recalcTimestamp=False, recalcBBoxes=False)
+
+        # 验证度量继承与实测 lsb / tsb
+        new_cmap = new_f.getBestCmap() or {}
+        self.assertIn(ord("姐"), new_cmap)
+        new_gn = new_cmap[ord("姐")]
+        self.assertEqual(new_gn, new_f.getGlyphOrder()[-1])
+
+        gs = new_f.getGlyphSet()
+        bp = BoundsPen(gs)
+        gs[new_gn].draw(bp)
+        self.assertIsNotNone(bp.bounds)
+        x0, _y0, _x1, y1 = bp.bounds
+
+        aw, lsb = new_f["hmtx"].metrics[new_gn]
+        self.assertEqual(aw, 960)
+        self.assertEqual(lsb, round(x0))
+
+        donor_gn = orig_f.getBestCmap()[ord("妈")]
+        donor_bp = BoundsPen(orig_f.getGlyphSet())
+        orig_f.getGlyphSet()[donor_gn].draw(donor_bp)
+        donor_ymax = donor_bp.bounds[3]
+        donor_ah, donor_tsb = orig_f["vmtx"].metrics[donor_gn]
+        ah, tsb = new_f["vmtx"].metrics[new_gn]
+        self.assertEqual(ah, donor_ah)
+        self.assertEqual(tsb, round(donor_tsb + (donor_ymax - y1)))
+
+        # 确认 hdmx 与 LTSH 已补齐且继承来源 A
+        self.assertEqual(new_f["hdmx"].hdmx[16][new_gn], 15)
+        self.assertEqual(new_f["LTSH"].yPels[new_gn], 12)
+
+        # 确认新字形坐标全部为整数且 AreaPen < 0
+        g = new_f["glyf"][new_gn]
+        for x, y in g.coordinates:
+            self.assertIsInstance(x, int)
+            self.assertIsInstance(y, int)
+        apen = AreaPen(gs)
+        gs[new_gn].draw(apen)
+        self.assertLess(apen.value, 0)
+
+    def test_post_30_preserved(self) -> None:
+        orig_bytes = _build_rich_synthetic_ttf(post_format=3.0)
+        proj = FontProject()
+        proj.load_font_bytes(orig_bytes, "rich30.ttf")
+        proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+        out_bytes, _fn, stats = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertTrue(stats["verify"]["ok"])
+        new_f = TTFont(io.BytesIO(out_bytes))
+        self.assertEqual(float(new_f["post"].formatType), 3.0)
+
+    def test_rename_switch_and_rules(self) -> None:
+        orig_bytes = _build_rich_synthetic_ttf()
+        proj = FontProject()
+        proj.load_font_bytes(orig_bytes, "rich.ttf")
+        proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+
+        out_bytes, _fn, stats = proj.export_ttf_bytes(rename_enabled=True, bump_mode="minor", include_credit=False)
+        self.assertTrue(stats["verify"]["ok"])
+        new_f = TTFont(io.BytesIO(out_bytes))
+        name_tbl = new_f["name"]
+
+        # 1. 删除日文记录 1041
+        self.assertEqual([r for r in name_tbl.names if r.langID == 0x0411], [])
+
+        # 2. Windows 3/1/1033 与 Mac 1/0/0 存在
+        for nid in (1, 2, 3, 4, 5, 6):
+            self.assertIsNotNone(name_tbl.getName(nid, 3, 1, 0x0409))
+            self.assertIsNotNone(name_tbl.getName(nid, 1, 0, 0))
+
+        # 3. PS 名纯 ASCII 且 <= 29
+        ps = name_tbl.getName(6, 3, 1, 0x0409).toUnicode()
+        self.assertRegex(ps, r"^[A-Za-z0-9-]+$")
+        self.assertLessEqual(len(ps), 29)
+
+        # 4. 标准 Regular 不写 ID 16/17
+        self.assertIsNone(name_tbl.getName(16, 3, 1, 0x0409))
+        self.assertIsNone(name_tbl.getName(17, 3, 1, 0x0409))
+
+        # 5. 版本号四处同步 (+0.001 -> 1.001)
+        self.assertAlmostEqual(float(new_f["head"].fontRevision), 1.001, places=3)
+        self.assertIn("1.001", name_tbl.getName(5, 3, 1, 0x0409).toUnicode())
+        self.assertIn("1.001", name_tbl.getName(3, 3, 1, 0x0409).toUnicode())
+        self.assertIn("1.001", name_tbl.getName(5, 1, 0, 0).toUnicode())
+
+        # 6. 默认不写 ID 10 署名
+        self.assertIsNone(name_tbl.getName(10, 3, 1, 0x0409))
+
+    def test_existing_glyph_protection_and_allow_replace(self) -> None:
+        orig_bytes = _build_rich_synthetic_ttf()
+        proj = FontProject()
+        proj.load_font_bytes(orig_bytes, "rich.ttf")
+        # 「好」在示例字体中已存在：默认不得覆盖
+        proj.confirm_stitch("好", {"op": "⿰", "donor_a": "妈", "donor_b": "字"})
+        out1, _fn1, st1 = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertEqual(st1["applied"], 0)
+        self.assertEqual(st1["skipped"], ["好"])
+        self.assertTrue(st1["verify"]["ok"])
+
+        # 显式允许替换：必须新建末尾字形，仅修改该码位 cmap 指向，原字形索引/轮廓不变
+        proj.confirm_stitch("好", {"op": "⿰", "donor_a": "妈", "donor_b": "字", "allow_replace": True})
+        out2, _fn2, st2 = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertEqual(st2["applied"], 1)
+        self.assertTrue(st2["verify"]["ok"])
+        orig_f = TTFont(io.BytesIO(orig_bytes))
+        new_f = TTFont(io.BytesIO(out2))
+        self.assertNotEqual(orig_f.getBestCmap()[ord("好")], new_f.getBestCmap()[ord("好")])
+
+    def test_verify_untouched_catches_tampering(self) -> None:
+        orig_bytes = _build_rich_synthetic_ttf()
+        f = TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
+        f["vhea"].ascent += 10  # 人为篡改 vhea
+        buf = io.BytesIO()
+        f.save(buf)
+        res = verify_untouched(orig_bytes, buf.getvalue(), rename_enabled=False)
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("vhea" in e for e in res["errors"]))
+
+    def test_demo_undo_redo_and_batch(self) -> None:
+        proj = FontProject()
+        proj.load_demo_font()
+        missing = proj.scan_text("姐妹森萌")
+        self.assertEqual(len(missing), 4)
+        proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+        self.assertEqual(len(proj.recipe["stitches"]), 1)
+        proj.undo()
+        self.assertEqual(len(proj.recipe["stitches"]), 0)
+        proj.redo()
+        self.assertEqual(len(proj.recipe["stitches"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

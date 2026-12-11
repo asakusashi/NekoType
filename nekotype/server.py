@@ -1,6 +1,16 @@
 """
 零框架本地 HTTP API 与静态资源服务（server）
 仅绑定 127.0.0.1，基于 Python 标准库 ThreadingHTTPServer，零第三方 Web 框架依赖。
+将接口精简为 9 个核心拼字台端点：
+  1. GET  /api/state              工程状态与本机 TTF 字体列表
+  2. POST /api/font/open          打开字体（上传二进制 / 本机路径 / 示例字体）
+  3. POST /api/stitch/scan        粘贴台词扫描缺字
+  4. POST /api/stitch/candidates  生成 4×4 拼字候选
+  5. POST /api/stitch/preview     拼字大图 + 同字体对比字 + 台词预览
+  6. POST /api/stitch/contours    查看来源字独立轮廓（粘连手工分组）
+  7. POST /api/stitch/confirm     确认单字或批量确认拼字
+  8. POST /api/stitch/undo        撤销 / 重做 / 删除单字 / 导入拼字记录
+  9. GET|POST /api/export         导出前自检清单 / 导出 TTF 与拼字记录
 """
 
 from __future__ import annotations
@@ -19,7 +29,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from nekotype import get_web_dir
 from nekotype.core.project import FontProject
 
-MAX_UPLOAD_BYTES = 120 * 1024 * 1024  # 单个字体上传上限 120 MB
+MAX_UPLOAD_BYTES = 120 * 1024 * 1024
 
 
 def list_system_ttf_fonts(query: str = "", limit: int = 80) -> list[dict[str, str]]:
@@ -27,10 +37,7 @@ def list_system_ttf_fonts(query: str = "", limit: int = 80) -> list[dict[str, st
     sys_name = platform.system()
     dirs: list[Path] = []
     if sys_name == "Darwin":
-        dirs = [
-            Path.home() / "Library" / "Fonts",
-            Path("/Library/Fonts"),
-        ]
+        dirs = [Path.home() / "Library" / "Fonts", Path("/Library/Fonts")]
     elif sys_name == "Windows":
         local_app = os.environ.get("LOCALAPPDATA", "")
         win_dir = os.environ.get("WINDIR", "C:\\Windows")
@@ -55,9 +62,7 @@ def list_system_ttf_fonts(query: str = "", limit: int = 80) -> list[dict[str, st
         except OSError:
             continue
         for p in entries:
-            if not p.is_file():
-                continue
-            if p.suffix.lower() != ".ttf":
+            if not p.is_file() or p.suffix.lower() != ".ttf":
                 continue
             if q and q not in p.name.lower():
                 continue
@@ -84,7 +89,6 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            # 保持桌面端控制台安静；可通过 NEKOTYPE_DEBUG=1 开启请求日志
             if os.environ.get("NEKOTYPE_DEBUG") == "1":
                 super().log_message(format, *args)
 
@@ -118,7 +122,7 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
                 return b""
             length = int(length_hdr)
             if length > MAX_UPLOAD_BYTES:
-                raise ValueError("文件过大（超过 120 MB 限制）。")
+                raise ValueError("字体文件过大（超过 120 MB 上限）。")
             return self.rfile.read(length)
 
         def _read_json(self) -> dict[str, Any]:
@@ -160,36 +164,38 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
                     return
 
                 if path == "/api/state":
-                    self._send_json({"ok": True, **project.get_state_summary()})
-                elif path == "/api/system-fonts":
+                    include_fonts = qs.get("fonts", ["0"])[0] == "1"
                     q = qs.get("q", [""])[0]
-                    self._send_json({"ok": True, "fonts": list_system_ttf_fonts(query=q)})
-                elif path == "/api/audit":
-                    self._send_json({"ok": True, **project.get_audit_report()})
-                elif path == "/api/punctuation":
-                    mode = qs.get("mode", ["v"])[0]
-                    mode = "h" if mode == "h" else "v"
-                    self._send_json({"ok": True, **project.get_punctuation_grid(mode=mode)})
-                elif path == "/api/ligatures":
-                    self._send_json({"ok": True, **project.get_ligatures_preview()})
-                elif path == "/api/export/ttf":
-                    data, fname, _stats = project.export_ttf_bytes()
-                    hdr = {"Content-Disposition": f"attachment; filename=\"export.ttf\"; filename*=UTF-8''{quote(fname)}"}
-                    self._send_bytes(data, "font/ttf", extra_headers=hdr)
-                elif path == "/api/export/recipe":
-                    data, fname = project.export_recipe_bytes()
-                    hdr = {"Content-Disposition": f"attachment; filename=\"recipe.json\"; filename*=UTF-8''{quote(fname)}"}
-                    self._send_bytes(data, "application/json; charset=utf-8", extra_headers=hdr)
-                elif path == "/api/export/comparison":
-                    direction = "ltr" if qs.get("direction", ["ttb"])[0] == "ltr" else "ttb"
-                    svg = project.export_comparison_svg(direction=direction)
-                    hdr = {}
-                    if qs.get("download", ["0"])[0] == "1":
-                        base = (project.basic_info or {}).get("family", "font")
-                        tag = "竖排对比" if direction == "ttb" else "横排对比"
-                        fn = f"{base}_{tag}.svg"
-                        hdr["Content-Disposition"] = f"attachment; filename=\"compare.svg\"; filename*=UTF-8''{quote(fn)}"
-                    self._send_bytes(svg.encode("utf-8"), "image/svg+xml; charset=utf-8", extra_headers=hdr)
+                    payload: dict[str, Any] = {"ok": True, **project.get_state_summary()}
+                    if include_fonts or q:
+                        payload["system_fonts"] = list_system_ttf_fonts(query=q)
+                    self._send_json(payload)
+                elif path == "/api/export":
+                    kind = qs.get("kind", ["ttf"])[0]
+                    if kind == "recipe":
+                        data, fname = project.export_recipe_bytes()
+                        hdr = {
+                            "Content-Disposition": (
+                                f"attachment; filename=\"stitches.json\"; filename*=UTF-8''{quote(fname)}"
+                            )
+                        }
+                        self._send_bytes(data, "application/json; charset=utf-8", extra_headers=hdr)
+                    else:
+                        rename_flag = qs.get("rename", [""])[0]
+                        rename_val = None if rename_flag == "" else (rename_flag == "1")
+                        bump_mode = qs.get("bump", [""])[0] or None
+                        custom_fam = qs.get("family", [None])[0]
+                        data, fname, _stats = project.export_ttf_bytes(
+                            rename_enabled=rename_val,
+                            bump_mode=bump_mode,
+                            custom_family=custom_fam,
+                        )
+                        hdr = {
+                            "Content-Disposition": (
+                                f"attachment; filename=\"export.ttf\"; filename*=UTF-8''{quote(fname)}"
+                            )
+                        }
+                        self._send_bytes(data, "font/ttf", extra_headers=hdr)
                 else:
                     self._send_error_json(f"未知接口：{path}", HTTPStatus.NOT_FOUND)
             except (ValueError, RuntimeError, FileNotFoundError) as exc:
@@ -203,92 +209,102 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
             parsed = urlparse(self.path)
             path = parsed.path
             try:
-                if path == "/api/font/upload":
-                    fname = unquote(self.headers.get("X-Filename", "font.ttf"))
-                    data = self._read_body()
-                    if not data:
-                        raise ValueError("上传的字体文件为空。")
-                    state = project.load_font_bytes(data, fname)
+                if path == "/api/font/open":
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "application/json" in ctype:
+                        body = self._read_json()
+                        if body.get("demo"):
+                            state = project.load_demo_font()
+                        elif body.get("path"):
+                            state = project.load_font_file(str(body["path"]))
+                        else:
+                            raise ValueError("请提供本地字体路径或选择示例字体。")
+                    else:
+                        fname = unquote(self.headers.get("X-Filename", "font.ttf"))
+                        if fname.lower().endswith(".otf"):
+                            raise ValueError(
+                                "检测到 .otf（CFF 轮廓）字体。NekoType 仅支持 .ttf（TrueType 轮廓），请先转成 .ttf 后再拖入。"
+                            )
+                        data = self._read_body()
+                        if not data:
+                            raise ValueError("拖入的字体文件为空，请重新选择。")
+                        state = project.load_font_bytes(data, fname)
                     self._send_json({"ok": True, **state})
-                elif path == "/api/font/open-path":
-                    body = self._read_json()
-                    fpath = body.get("path", "")
-                    if not fpath:
-                        raise ValueError("缺少字体路径参数。")
-                    state = project.load_font_file(fpath)
-                    self._send_json({"ok": True, **state})
-                elif path == "/api/ruler/open-path":
-                    body = self._read_json()
-                    info = project.load_custom_ruler(body.get("path", ""))
-                    self._send_json({"ok": True, "ruler": info})
-                elif path == "/api/ruler/reset":
-                    info = project.reset_default_ruler()
-                    self._send_json({"ok": True, "ruler": info})
-                elif path == "/api/recipe/update":
-                    body = self._read_json()
-                    patch = body.get("patch", body)
-                    replace = bool(body.get("replace", False))
-                    recipe = project.update_recipe(patch, replace=replace)
-                    self._send_json({"ok": True, "recipe": recipe, "revision": project._revision})
-                elif path == "/api/recipe/profile":
-                    body = self._read_json()
-                    prof = body.get("profile", "standard")
-                    keep = bool(body.get("keep_user_work", True))
-                    recipe = project.switch_profile(prof, keep_user_work=keep)
-                    self._send_json({"ok": True, "recipe": recipe, "revision": project._revision})
-                elif path == "/api/recipe/import":
-                    body = self._read_json()
-                    raw_recipe = body.get("recipe", body)
-                    res = project.load_recipe_json(raw_recipe)
-                    self._send_json({"ok": True, **res})
-                elif path == "/api/quick-fix":
-                    body = self._read_json()
-                    action = body.get("action", "all")
-                    report = project.quick_fix(action)
-                    self._send_json({"ok": True, "recipe": project.recipe, "audit": report})
-                elif path == "/api/preview":
+
+                elif path == "/api/stitch/scan":
                     body = self._read_json()
                     text = str(body.get("text", ""))
-                    direction = "ltr" if body.get("direction") == "ltr" else "ttb"
-                    features = body.get("features") or {}
-                    res = project.get_preview(text=text, direction=direction, features=features)
-                    self._send_json({"ok": True, **res})
+                    res = project.scan_text(text)
+                    self._send_json({"ok": True, "missing": res})
+
                 elif path == "/api/stitch/candidates":
                     body = self._read_json()
                     ch = str(body.get("char", "")).strip()
                     if len(ch) != 1:
-                        raise ValueError("请输入单个目标汉字。")
+                        raise ValueError("请输入单个需要补齐的汉字。")
                     ids_ov = body.get("ids_override")
                     res = project.stitch_candidates(ch, ids_override=ids_ov)
                     self._send_json({"ok": True, **res})
+
                 elif path == "/api/stitch/preview":
                     body = self._read_json()
                     spec = body.get("spec", {})
-                    do_union = bool(body.get("do_union", False))
-                    res = project.stitch_preview(spec, do_union=do_union)
+                    target_char = str(body.get("char", "")).strip()
+                    sample_text = str(body.get("sample_text", ""))
+                    res = project.stitch_preview(spec, target_char=target_char, sample_text=sample_text)
                     self._send_json({"ok": True, **res})
+
                 elif path == "/api/stitch/contours":
                     body = self._read_json()
                     ch = str(body.get("char", "")).strip()
                     op = "⿱" if body.get("op") == "⿱" else "⿰"
                     res = project.stitch_donor_contours(ch, op=op)
                     self._send_json({"ok": True, **res})
-                elif path == "/api/stitch/save":
+
+                elif path == "/api/stitch/confirm":
                     body = self._read_json()
-                    ch = str(body.get("char", "")).strip()
-                    spec = body.get("spec", {})
-                    res = project.stitch_save(ch, spec)
-                    self._send_json({"ok": True, **res, "stitches": project.recipe.get("stitches", {})})
-                elif path == "/api/stitch/delete":
+                    if isinstance(body.get("items"), list):
+                        state = project.confirm_batch(body["items"])
+                    else:
+                        ch = str(body.get("char", "")).strip()
+                        spec = body.get("spec", {})
+                        state = project.confirm_stitch(ch, spec)
+                    self._send_json({"ok": True, **state})
+
+                elif path == "/api/stitch/undo":
                     body = self._read_json()
-                    ch = str(body.get("char", "")).strip()
-                    res = project.stitch_delete(ch)
-                    self._send_json({"ok": True, **res, "stitches": project.recipe.get("stitches", {})})
-                elif path == "/api/stitch/scan-text":
+                    action = str(body.get("action", "undo"))
+                    if action == "undo":
+                        state = project.undo()
+                    elif action == "redo":
+                        state = project.redo()
+                    elif action == "delete":
+                        ch = str(body.get("char", "")).strip()
+                        state = project.delete_stitch(ch)
+                    elif action == "import":
+                        raw = body.get("recipe", body)
+                        state = project.import_recipe_json(raw)
+                    else:
+                        raise ValueError(f"未知撤销操作：{action}")
+                    self._send_json({"ok": True, **state})
+
+                elif path == "/api/export":
                     body = self._read_json()
-                    text = str(body.get("text", ""))
-                    res = project.stitch_scan_text(text)
-                    self._send_json({"ok": True, "missing": res})
+                    action = str(body.get("action", "preview"))
+                    if action == "options":
+                        exp = project.update_export_options(body.get("export", body))
+                        self._send_json({"ok": True, "export": exp})
+                    else:
+                        if isinstance(body.get("export"), dict):
+                            project.update_export_options(body["export"])
+                        preview = project.get_export_preview(
+                            rename_enabled=body.get("rename_enabled"),
+                            bump_mode=body.get("bump_mode"),
+                            custom_family=body.get("custom_family_name"),
+                            include_credit=body.get("include_credit"),
+                        )
+                        self._send_json({"ok": True, **preview})
+
                 else:
                     self._send_error_json(f"未知接口：{path}", HTTPStatus.NOT_FOUND)
             except (ValueError, RuntimeError, FileNotFoundError) as exc:

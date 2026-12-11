@@ -1,5 +1,5 @@
 #!/bin/bash
-# 野猫修字台（NekoType）macOS 一键启动脚本 — 咲良田的野猫汉化组制作
+# 野猫拼字台（NekoType）macOS 一键启动脚本 — 咲良田的野猫汉化组制作
 set -e
 cd "$(dirname "$0")"
 
@@ -16,7 +16,7 @@ if [ ! -d ".venv" ]; then
     read -n 1 -s -r -p "按任意键退出..."
     exit 1
   fi
-  echo "[NekoType] 首次运行：正在创建虚拟环境并安装 4 个核心依赖..."
+  echo "[NekoType] 首次运行：正在创建虚拟环境并安装核心依赖..."
   "$PY" -m venv .venv
   .venv/bin/python -m pip install --upgrade pip --quiet
   .venv/bin/python -m pip install -r requirements.txt

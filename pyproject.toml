@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nekotype"
-version = "0.1.0"
-description = "野猫修字台（NekoType）— 汉化字体竖排修复、日式标点校正、自由连字与拼字补字工具（咲良田的野猫汉化组制作）"
+version = "0.2.0"
+description = "野猫拼字台（NekoType）— 用字体自己的偏旁补缺字、最小侵入 TrueType 拼字工具（咲良田的野猫汉化组制作）"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
@@ -13,9 +13,13 @@ authors = [
 ]
 dependencies = [
   "fonttools>=4.53.0",
-  "uharfbuzz>=0.43.0",
   "skia-pathops>=0.8.0",
   "pywebview>=5.1",
+]
+
+[project.optional-dependencies]
+test = [
+  "uharfbuzz>=0.43.0",
 ]
 
 [project.scripts]
