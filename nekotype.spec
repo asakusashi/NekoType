@@ -16,6 +16,8 @@ datas = [
 
 hiddenimports = [
     "fontTools.ttLib.tables._g_l_y_f",
+    "fontTools.ttLib.tables.C_F_F_",
+    "fontTools.ttLib.tables.V_O_R_G_",
     "fontTools.ttLib.tables._h_m_t_x",
     "fontTools.ttLib.tables._v_h_e_a",
     "fontTools.ttLib.tables._v_m_t_x",
@@ -87,8 +89,8 @@ if sys.platform == "darwin":
             "NSHighResolutionCapable": True,
             "CFBundleDocumentTypes": [
                 {
-                    "CFBundleTypeName": "TrueType Font",
-                    "CFBundleTypeExtensions": ["ttf"],
+                    "CFBundleTypeName": "TrueType / OpenType Font",
+                    "CFBundleTypeExtensions": ["ttf", "otf"],
                     "CFBundleTypeRole": "Editor",
                 }
             ],

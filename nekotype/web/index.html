@@ -10,7 +10,7 @@
   <div id="drop-overlay" class="drop-overlay hidden">
     <div class="drop-overlay-box">
       <div class="drop-icon">字</div>
-      <div>松开鼠标载入 TrueType（<code>.ttf</code>）字体</div>
+      <div>松开鼠标载入字体（<code>.ttf</code> / <code>.otf</code>）</div>
     </div>
   </div>
 
@@ -30,14 +30,14 @@
       </div>
 
       <div class="topbar-actions">
-        <button id="btn-open-font" class="btn btn-secondary" title="打开本地 .ttf 字体文件">打开字体</button>
-        <button id="btn-system-fonts" class="btn btn-secondary" title="从本机已安装的字体中选择 .ttf">本机字体</button>
+        <button id="btn-open-font" class="btn btn-secondary" title="打开本地 .ttf / .otf 字体文件">打开字体</button>
+        <button id="btn-system-fonts" class="btn btn-secondary" title="从本机已安装的字体中选择 .ttf / .otf">本机字体</button>
         <button id="btn-import-record" class="btn btn-secondary" title="导入之前保存的 .nekotype.json 拼字记录" disabled>导入记录</button>
         <button id="btn-undo" class="btn btn-secondary" title="撤销上一步拼字操作 (⌘Z / Ctrl+Z)" disabled>撤销</button>
         <button id="btn-redo" class="btn btn-secondary" title="重做已撤销的操作 (⌘⇧Z / Ctrl+Y)" disabled>重做</button>
         <button id="btn-shortcuts" class="btn btn-ghost" title="查看快捷键说明 (?)">?</button>
       </div>
-      <input id="file-font-input" type="file" accept=".ttf" hidden />
+      <input id="file-font-input" type="file" accept=".ttf,.otf" hidden />
       <input id="file-record-input" type="file" accept=".json,.nekotype.json" hidden />
     </header>
 
@@ -60,8 +60,8 @@
           <div class="guide-step">
             <span class="step-num">1</span>
             <div>
-              <strong>拖入 .ttf 字体</strong>
-              <p>把 TrueType（<code>.ttf</code>）字体文件拖进窗口，或点下方按钮选取。</p>
+              <strong>拖入 .ttf / .otf 字体</strong>
+              <p>把 TrueType（<code>.ttf</code>）或 OpenType（<code>.otf</code>）字体拖进窗口，或点下方按钮选取。</p>
             </div>
           </div>
           <div class="guide-step">
@@ -81,7 +81,7 @@
         </div>
 
         <div class="empty-cta">
-          <button id="btn-empty-open" class="btn btn-primary btn-lg">选择 .ttf 字体文件</button>
+          <button id="btn-empty-open" class="btn btn-primary btn-lg">选择字体文件 (.ttf / .otf)</button>
           <button id="btn-empty-demo" class="btn btn-accent-outline btn-lg" title="无需准备字体，立刻载入内置演示字体体验完整拼字流程">试一试示例字体</button>
           <button id="btn-empty-sys" class="btn btn-secondary btn-lg">从本机字体库选取</button>
         </div>
@@ -335,15 +335,15 @@
 
       <div class="bottom-actions">
         <span id="export-status-pill" class="pill pill-muted hidden"></span>
-        <button id="btn-reveal-last" class="btn btn-ghost btn-sm hidden" title="在访达或文件夹中打开上次导出的 TTF">查看已导出文件</button>
+        <button id="btn-reveal-last" class="btn btn-ghost btn-sm hidden" title="在访达或文件夹中打开上次导出的字体文件">查看已导出文件</button>
         <button id="btn-export-record" class="btn btn-secondary" title="保存当前所有拼字记录为 .nekotype.json，下次可导入重用" disabled>导出拼字记录</button>
-        <button id="btn-export-ttf" class="btn btn-primary" title="执行原字体未改动自检并导出 .ttf" disabled>自检并导出 TTF</button>
+        <button id="btn-export-ttf" class="btn btn-primary" title="执行原字体未改动自检并按原格式导出 .ttf / .otf" disabled>自检并导出字体</button>
       </div>
     </footer>
 
     <!-- 常驻状态栏 -->
     <div id="statusbar" class="statusbar">
-      <span id="status-msg">就绪 · 拖入 .ttf 字体或点击「试一试示例字体」开始</span>
+      <span id="status-msg">就绪 · 拖入 .ttf / .otf 字体或点击「试一试示例字体」开始</span>
       <span class="status-right">快捷键：<code>1-9</code> 选候选 · <code>方向键</code> 微调 · <code>Enter</code> 确认 · <code>?</code> 全部快捷键</span>
     </div>
   </div>
@@ -352,7 +352,7 @@
   <div id="modal-sysfonts" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>选择本机 TrueType（.ttf）字体</h3>
+        <h3>选择本机字体（.ttf / .otf）</h3>
         <button class="btn btn-ghost btn-sm modal-close" data-close="modal-sysfonts">✕</button>
       </div>
       <input id="input-sysfont-q" class="search-input" type="text" placeholder="输入字体文件名搜索……" />
@@ -392,7 +392,7 @@
       <div id="export-error-box" class="export-error-box hidden"></div>
       <div class="modal-footer">
         <button class="btn btn-secondary modal-close" data-close="modal-export-confirm">再改改</button>
-        <button id="btn-do-export" class="btn btn-primary">确认导出 TTF</button>
+        <button id="btn-do-export" class="btn btn-primary">确认导出字体</button>
       </div>
     </div>
   </div>

@@ -24,7 +24,12 @@ from fontTools.ttLib import TTFont
 
 from nekotype import APP_CREDIT, APP_EN_NAME, APP_NAME, APP_VERSION
 from nekotype.core.demo_font import get_demo_font_bytes
-from nekotype.core.glyph_ops import get_glyph_bounds, get_path_bounds
+from nekotype.core.glyph_ops import (
+    get_glyph_bounds,
+    get_path_bounds,
+    is_cff_font,
+    is_cid_cff_font,
+)
 from nekotype.core.recipe import (
     detect_replay_conflicts,
     make_default_recipe,
@@ -163,6 +168,9 @@ def rename_font_for_export(
     if include_credit:
         name_tbl.setName(f"Stitched with {APP_EN_NAME} ({APP_CREDIT})", 10, 3, 1, 0x0409)
 
+    if is_cff_font(font) and font["CFF "].cff.fontNames:
+        font["CFF "].cff.fontNames[0] = ps_name
+
     font["head"].fontRevision = new_rev
     return {
         "family": new_family,
@@ -208,6 +216,8 @@ def get_font_basic_info(font: TTFont, file_name: str = "", font_bytes: bytes = b
         "ps_name": ps_name,
         "version": version_str,
         "font_revision": f"{rev:.3f}",
+        "font_format": "otf" if is_cff_font(font) else "ttf",
+        "is_cid": is_cid_cff_font(font),
         "upem": upem,
         "num_glyphs": len(font.getGlyphOrder()),
         "cmap_count": len(cmap),
@@ -215,6 +225,7 @@ def get_font_basic_info(font: TTFont, file_name: str = "", font_bytes: bytes = b
         "has_vmtx": "vmtx" in font and "vhea" in font,
         "has_hdmx": "hdmx" in font,
         "has_ltsh": "LTSH" in font,
+        "has_vorg": "VORG" in font,
         "font_hash": full_sha[:16],
         "sha256": full_sha,
     }
@@ -254,6 +265,12 @@ class FontProject:
     def loaded(self) -> bool:
         return self.orig_bytes is not None and self._orig_font is not None
 
+    @property
+    def font_format(self) -> str:
+        if self.basic_info and self.basic_info.get("font_format") == "otf":
+            return "otf"
+        return "ttf"
+
     def load_font_bytes(
         self,
         data: bytes,
@@ -266,11 +283,15 @@ class FontProject:
                 font = TTFont(io.BytesIO(data), recalcTimestamp=False, recalcBBoxes=False)
             except Exception as exc:
                 raise ValueError(
-                    f"无法识别该字体文件（{exc}）。请确认它是未损坏的 TrueType（.ttf）字体。"
+                    f"无法识别该字体文件（{exc}）。请确认它是未损坏的 .ttf 或 .otf 字体。"
                 ) from exc
-            if "CFF " in font or "CFF2" in font or "glyf" not in font:
+            if "CFF2" in font:
                 raise ValueError(
-                    "检测到 OpenType/CFF（.otf）或非 TrueType 轮廓字体。NekoType 仅支持 .ttf（glyf 轮廓）以避免轮廓重转失真；请先用 otf2ttf / FontForge 转存为 .ttf 后再拖入。"
+                    "检测到 CFF2 可变字体（Variable OTF），暂不支持直接增量写入；请先使用静态实例的 .ttf 或 .otf 字体。"
+                )
+            if "glyf" not in font and "CFF " not in font:
+                raise ValueError(
+                    "未检测到 TrueType（glyf）或 OpenType（CFF）轮廓表，无法进行拼字。"
                 )
             self.orig_bytes = data
             self.file_name = file_name
@@ -296,10 +317,6 @@ class FontProject:
         p = Path(path).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"找不到字体文件：{p}。请检查文件是否已被移动或删除。")
-        if p.suffix.lower() == ".otf":
-            raise ValueError(
-                "暂不支持直接打开 .otf（CFF 轮廓）字体。请先将字体转换为 .ttf（TrueType 轮廓）后再试。"
-            )
         data = p.read_bytes()
         return self.load_font_bytes(data, p.name, source_path=str(p), is_demo=False)
 
@@ -309,7 +326,7 @@ class FontProject:
 
     def _require_loaded(self) -> None:
         if not self.loaded:
-            raise RuntimeError("请先拖入或打开一个 .ttf 字体文件（也可点击「试一试示例字体」）。")
+            raise RuntimeError("请先拖入或打开一个 .ttf 或 .otf 字体文件（也可点击「试一试示例字体」）。")
 
     def _push_undo(self) -> None:
         self._undo_stack.append(copy.deepcopy(self.recipe["stitches"]))
@@ -635,12 +652,13 @@ class FontProject:
         if not verify_res["ok"]:
             raise RuntimeError("导出自检未通过，已拒绝导出：" + "；".join(verify_res["errors"]))
 
+        ext = self.font_format
         if export_names:
             base_out = export_names["family"]
         else:
-            stem = Path(self.file_name or "font.ttf").stem
+            stem = Path(self.file_name or f"font.{ext}").stem
             base_out = f"{stem}_拼字"
-        safe_file = re.sub(r'[\\/:*?"<>|]+', "_", base_out).strip() + ".ttf"
+        safe_file = re.sub(r'[\\/:*?"<>|]+', "_", base_out).strip() + f".{ext}"
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         stats = {

@@ -7,10 +7,14 @@ import unittest
 from pathlib import Path
 
 from fontTools.fontBuilder import FontBuilder
+from fontTools.misc.psCharStrings import T2WidthExtractor
 from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+
+import pathops
 
 from nekotype.core.demo_font import get_demo_font_bytes
 from nekotype.core.project import FontProject
@@ -314,6 +318,90 @@ class TestNekoTypeCore(unittest.TestCase):
             self.assertEqual(out_ttf.stat().st_size, len(b1))
             self.assertFalse(proj.has_unsaved_changes())
             self.assertEqual(proj.get_state_summary()["last_exported_path"], str(out_ttf))
+
+    def test_otf_native_stitch_and_rename(self) -> None:
+        ttf = TTFont(io.BytesIO(get_demo_font_bytes()))
+        order = ttf.getGlyphOrder()
+        cmap = ttf.getBestCmap() or {}
+        gs = ttf.getGlyphSet()
+        nom = 500
+        charstrings = {}
+        for gn in order:
+            p = pathops.Path()
+            gs[gn].draw(p.getPen())
+            p = pathops.simplify(p, clockwise=False, fix_winding=True) if len(p) > 0 else p
+            aw = ttf["hmtx"].metrics[gn][0]
+            pen = T2CharStringPen(aw - nom, None)
+            if len(p) > 0:
+                p.draw(pen)
+            charstrings[gn] = pen.getCharString()
+
+        donor_gn = cmap[ord("妈")]
+        p_d = pathops.Path()
+        gs[donor_gn].draw(p_d.getPen())
+        p_d = pathops.simplify(p_d, clockwise=False, fix_winding=True)
+        pen_d = T2CharStringPen(960 - nom, None)
+        p_d.draw(pen_d)
+        charstrings[donor_gn] = pen_d.getCharString()
+
+        fb = FontBuilder(1000, isTTF=False)
+        fb.setupGlyphOrder(order)
+        fb.setupCharacterMap(cmap)
+        fb.setupCFF("DemoOTF-Regular", {"FullName": "Demo OTF Regular"}, charstrings, {"nominalWidthX": nom, "defaultWidthX": 0})
+        hmtx_map = {gn: ttf["hmtx"].metrics[gn] for gn in order}
+        hmtx_map[donor_gn] = (960, hmtx_map[donor_gn][1])
+
+        fb.setupHorizontalMetrics(hmtx_map)
+        fb.setupHorizontalHeader(ascent=880, descent=-120)
+        fb.setupVerticalMetrics({gn: ttf["vmtx"].metrics[gn] for gn in order})
+        fb.setupVerticalHeader()
+        fb.setupNameTable({"familyName": "Demo OTF", "styleName": "Regular"})
+        fb.setupOS2()
+        fb.setupPost()
+        fb.setupHead(fontRevision=1.0, created=3800000000, modified=3800000000)
+
+        # 添加 VORG 表与日文 1041 name 记录
+        vorg = newTable("VORG")
+        vorg.majorVersion = 1
+        vorg.minorVersion = 0
+        vorg.defaultVertOriginY = 880
+        vorg.VOriginRecords = {donor_gn: 865}
+        fb.font["VORG"] = vorg
+        fb.font["name"].setName("デモOTF", 1, 3, 1, 0x0411)
+
+        buf = io.BytesIO()
+        fb.font.save(buf)
+        orig_otf_bytes = buf.getvalue()
+
+        proj = FontProject()
+        st = proj.load_font_bytes(orig_otf_bytes, "DemoOTF.otf")
+        self.assertEqual(st["basic"]["font_format"], "otf")
+        self.assertEqual(proj.font_format, "otf")
+
+        proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+
+        # 日常导出（保持 .otf 后缀，不改名）
+        out_daily, fname_daily, stats_daily = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertTrue(fname_daily.endswith(".otf"))
+        self.assertTrue(out_daily.startswith(b"OTTO"))
+        self.assertTrue(stats_daily["verify"]["ok"], stats_daily["verify"]["errors"])
+        self.assertEqual(stats_daily["verify"]["summary"]["font_format"], "otf")
+
+        new_f = TTFont(io.BytesIO(out_daily), recalcTimestamp=False, recalcBBoxes=False)
+        new_gn = new_f.getBestCmap()[ord("姐")]
+        self.assertEqual(new_f["hmtx"].metrics[new_gn][0], 960)
+        self.assertEqual(new_f["VORG"].VOriginRecords[new_gn], 865)
+
+        # 发版改名导出（同步更新 cff.fontNames 与 name 表，清理 1041）
+        out_rel, fname_rel, stats_rel = proj.export_ttf_bytes(rename_enabled=True, bump_mode="minor")
+        self.assertTrue(fname_rel.endswith(".otf"))
+        self.assertTrue(stats_rel["verify"]["ok"], stats_rel["verify"]["errors"])
+        rel_f = TTFont(io.BytesIO(out_rel), recalcTimestamp=False, recalcBBoxes=False)
+        self.assertEqual(
+            rel_f["CFF "].cff.fontNames[0],
+            stats_rel["export_names"]["ps_name"],
+        )
+        self.assertEqual([r for r in rel_f["name"].names if r.langID == 0x0411], [])
 
 
 if __name__ == "__main__":

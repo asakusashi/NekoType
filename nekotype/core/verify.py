@@ -17,6 +17,7 @@ import io
 import struct
 from typing import Any
 
+from fontTools.misc.psCharStrings import T2WidthExtractor
 from fontTools.pens.areaPen import AreaPen
 from fontTools.ttLib import TTFont
 
@@ -97,6 +98,34 @@ def _header_fields_except(tbl: Any, exclude: set[str]) -> dict[str, Any]:
 
 def _check_glyph_geometry_integer_and_clockwise(font: TTFont, gname: str) -> list[str]:
     errs: list[str] = []
+    if "CFF " in font and "glyf" not in font:
+        gs = font.getGlyphSet()
+        apen = AreaPen(gs)
+        gs[gname].draw(apen)
+        if apen.value != 0 and apen.value <= 0:
+            errs.append(f"新增 OTF 字形 {gname} 轮廓方向异常（AreaPen={apen.value:.1f}，CFF 外轮廓应 > 0）")
+        # 校验 T2WidthExtractor 宽度与 hmtx 误差为 0
+        cff = font["CFF "].cff
+        top = cff.topDictIndex[0]
+        cs = top.CharStrings[gname]
+        if hasattr(top, "ROS"):
+            gid = font.getGlyphID(gname)
+            priv = top.FDArray[int(top.FDSelect[gid])].Private
+        else:
+            priv = top.Private
+        ext = T2WidthExtractor(
+            getattr(priv, "Subrs", []),
+            cff.GlobalSubrs,
+            getattr(priv, "nominalWidthX", 0),
+            getattr(priv, "defaultWidthX", 0),
+        )
+        ext.execute(cs)
+        t2_w = getattr(ext, "width", None)
+        hmtx_w = font["hmtx"].metrics[gname][0]
+        if t2_w is None or int(round(t2_w)) != int(hmtx_w):
+            errs.append(f"新增 OTF 字形 {gname} CharString 宽度 ({t2_w}) 与 hmtx ({hmtx_w}) 不一致")
+        return errs
+
     glyf = font["glyf"]
     g = glyf[gname]
     if g.numberOfContours > 0:
@@ -135,27 +164,34 @@ def verify_untouched(
     orig = TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
     new = TTFont(io.BytesIO(new_bytes), recalcTimestamp=False, recalcBBoxes=False)
 
-    if "glyf" not in orig or "glyf" not in new:
-        errors.append("缺少 glyf 表（仅支持 TrueType 轮廓字体）")
+    orig_is_ttf = "glyf" in orig
+    new_is_ttf = "glyf" in new
+    orig_is_otf = "CFF " in orig and not orig_is_ttf
+    new_is_otf = "CFF " in new and not new_is_ttf
+
+    if not ((orig_is_ttf and new_is_ttf) or (orig_is_otf and new_is_otf)):
+        errors.append("轮廓表类型不支持或发生改变（仅支持 TTF glyf 或 OTF CFF ）")
         return {"ok": False, "errors": errors, "summary": {}}
+
+    is_cid = orig_is_otf and hasattr(orig["CFF "].cff.topDictIndex[0], "ROS")
 
     # 2. glyphOrder 与 maxp.numGlyphs
     orig_order = list(orig.getGlyphOrder())
     new_order = list(new.getGlyphOrder())
     n_orig = len(orig_order)
-    is_post3 = ("post" in orig and float(orig["post"].formatType) == 3.0)
+    is_ttf_post3 = orig_is_ttf and ("post" in orig and float(orig["post"].formatType) == 3.0)
 
     if len(new_order) < n_orig:
         errors.append("glyphOrder 长度变小：原有字形被删除")
-    elif not is_post3 and new_order[:n_orig] != orig_order:
+    elif not is_ttf_post3 and new_order[:n_orig] != orig_order:
         errors.append("glyphOrder 前缀被改变：原有字形索引发生错位或被删除")
-    elif is_post3 and len(new_order) != n_orig + len(expected_added):
+    elif is_ttf_post3 and len(new_order) != n_orig + len(expected_added):
         errors.append(
             f"post 3.0 字形数量不符：原 {n_orig} + 新增 {len(expected_added)} != 实际 {len(new_order)}"
         )
 
     actual_added = new_order[n_orig:]
-    if expected_added and not is_post3 and actual_added != expected_added:
+    if expected_added and not is_ttf_post3 and actual_added != expected_added:
         errors.append(f"新增字形顺序不符：期望 {expected_added}，实际 {actual_added}")
 
     if int(new["maxp"].numGlyphs) != len(new_order):
@@ -163,7 +199,7 @@ def verify_untouched(
             f"maxp.numGlyphs ({new['maxp'].numGlyphs}) 与 glyphOrder 长度 ({len(new_order)}) 不一致"
         )
 
-    # 3. 原有字形轮廓、hmtx、vmtx
+    # 3. 原有字形轮廓、hmtx、vmtx（及 OTF 的 FDSelect / VORG）
     orig_hmtx = orig["hmtx"].metrics
     new_hmtx = new["hmtx"].metrics
     orig_vmtx = orig["vmtx"].metrics if "vmtx" in orig else None
@@ -172,23 +208,62 @@ def verify_untouched(
     if (orig_vmtx is not None) != (new_vmtx is not None):
         errors.append("vmtx 表的存在性发生了变化")
 
-    changed_glyf: list[str] = []
+    changed_outline: list[str] = []
     changed_hmtx: list[str] = []
     changed_vmtx: list[str] = []
-    for gn in orig_order:
-        if gn not in new["glyf"]:
-            changed_glyf.append(gn)
-            continue
-        if _glyph_signature(orig, gn) != _glyph_signature(new, gn):
-            changed_glyf.append(gn)
-        if orig_hmtx.get(gn) != new_hmtx.get(gn):
-            changed_hmtx.append(gn)
-        if orig_vmtx is not None and new_vmtx is not None:
-            if orig_vmtx.get(gn) != new_vmtx.get(gn):
-                changed_vmtx.append(gn)
 
-    if changed_glyf:
-        errors.append(f"原有字形轮廓被修改（共 {len(changed_glyf)} 个，示例：{changed_glyf[:5]}）")
+    if orig_is_otf:
+        orig_top = orig["CFF "].cff.topDictIndex[0]
+        new_top = new["CFF "].cff.topDictIndex[0]
+        orig_cs = orig_top.CharStrings
+        new_cs = new_top.CharStrings
+        for idx, gn in enumerate(orig_order):
+            if gn not in new_cs:
+                changed_outline.append(gn)
+                continue
+            ocs = orig_cs[gn]
+            ncs = new_cs[gn]
+            ob = getattr(ocs, "bytecode", None)
+            nb = getattr(ncs, "bytecode", None)
+            if ob is not None and nb is not None:
+                if ob != nb:
+                    changed_outline.append(gn)
+            elif ocs.program != ncs.program:
+                changed_outline.append(gn)
+            if is_cid and int(orig_top.FDSelect[idx]) != int(new_top.FDSelect[idx]):
+                changed_outline.append(f"{gn}(FD)")
+            if orig_hmtx.get(gn) != new_hmtx.get(gn):
+                changed_hmtx.append(gn)
+            if orig_vmtx is not None and new_vmtx is not None:
+                if orig_vmtx.get(gn) != new_vmtx.get(gn):
+                    changed_vmtx.append(gn)
+        if "VORG" in orig:
+            if "VORG" not in new:
+                errors.append("原字体存在 VORG 表，但新字体缺失")
+            else:
+                if orig["VORG"].defaultVertOriginY != new["VORG"].defaultVertOriginY:
+                    errors.append("VORG.defaultVertOriginY 被修改")
+                o_vorg = orig["VORG"].VOriginRecords
+                n_vorg = new["VORG"].VOriginRecords
+                for gn in orig_order:
+                    if o_vorg.get(gn) != n_vorg.get(gn):
+                        errors.append(f"VORG 原有字形 {gn} 记录被修改")
+                        break
+    else:
+        for gn in orig_order:
+            if gn not in new["glyf"]:
+                changed_outline.append(gn)
+                continue
+            if _glyph_signature(orig, gn) != _glyph_signature(new, gn):
+                changed_outline.append(gn)
+            if orig_hmtx.get(gn) != new_hmtx.get(gn):
+                changed_hmtx.append(gn)
+            if orig_vmtx is not None and new_vmtx is not None:
+                if orig_vmtx.get(gn) != new_vmtx.get(gn):
+                    changed_vmtx.append(gn)
+
+    if changed_outline:
+        errors.append(f"原有字形轮廓被修改（共 {len(changed_outline)} 个，示例：{changed_outline[:5]}）")
     if changed_hmtx:
         errors.append(f"原有字形 hmtx 度量被修改（共 {len(changed_hmtx)} 个，示例：{changed_hmtx[:5]}）")
     if changed_vmtx:
@@ -231,6 +306,8 @@ def verify_untouched(
             errors.append(
                 f"未开启改名开关，但 head.fontRevision 被修改（{orig['head'].fontRevision} -> {new['head'].fontRevision}）"
             )
+        if orig_is_otf and orig["CFF "].cff.fontNames != new["CFF "].cff.fontNames:
+            errors.append("未开启改名开关，但 CFF fontNames 被修改")
 
     # 7. post 格式保留检查
     if "post" in orig and "post" in new:
@@ -303,6 +380,8 @@ def verify_untouched(
         errors.extend(_check_glyph_geometry_integer_and_clockwise(new, gn))
 
     summary = {
+        "font_format": "otf" if orig_is_otf else "ttf",
+        "is_cid": is_cid,
         "orig_glyph_count": n_orig,
         "new_glyph_count": len(new_order),
         "added_glyphs": actual_added,
@@ -312,6 +391,7 @@ def verify_untouched(
         "has_vmtx": orig_vmtx is not None,
         "has_hdmx": "hdmx" in orig,
         "has_ltsh": "LTSH" in orig,
+        "has_vorg": "VORG" in orig,
         "ivs_entries": sum(sum(len(v) for v in t.uvsDict.values()) for t in orig_ivs),
     }
     return {

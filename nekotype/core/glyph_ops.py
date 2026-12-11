@@ -21,12 +21,36 @@ from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.recordingPen import DecomposingRecordingPen
 from fontTools.pens.roundingPen import RoundingPen
 from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables._g_l_y_f import Glyph
 
 BBox = tuple[float, float, float, float]
+
+
+def is_cff_font(font: TTFont) -> bool:
+    """判断是否为静态 CFF（.otf）字体。"""
+    return "CFF " in font and "glyf" not in font
+
+
+def is_cid_cff_font(font: TTFont) -> bool:
+    """判断是否为 CID-keyed CFF（常见于日文 .otf）字体。"""
+    if not is_cff_font(font):
+        return False
+    top = font["CFF "].cff.topDictIndex[0]
+    return hasattr(top, "ROS")
+
+
+def next_cid_glyph_name(font: TTFont) -> tuple[str, int]:
+    """为 CID-keyed CFF 生成下一个递增的 cidXXXXX 字形名。"""
+    max_cid = -1
+    for gn in font.getGlyphOrder():
+        if gn.startswith("cid") and gn[3:].isdigit():
+            max_cid = max(max_cid, int(gn[3:]))
+    next_cid = max_cid + 1
+    return f"cid{next_cid:05d}", next_cid
 
 
 def get_glyph_bounds(font: TTFont, glyph_name: str) -> BBox | None:
@@ -146,12 +170,16 @@ def scale_path(
     return transform_path(path, t)
 
 
-def simplify_path(path: pathops.Path, fix_winding: bool = True) -> pathops.Path:
-    """使用 skia-pathops 简化重叠路径并规范 TrueType 绕向（外轮廓顺时针）。"""
+def simplify_path(
+    path: pathops.Path,
+    fix_winding: bool = True,
+    clockwise: bool = True,
+) -> pathops.Path:
+    """使用 skia-pathops 简化重叠路径并规范绕向（TTF 外轮廓顺时针，CFF 逆时针）。"""
     if len(path) == 0:
         return pathops.Path()
     try:
-        simplified = pathops.simplify(path, clockwise=True, fix_winding=fix_winding)
+        simplified = pathops.simplify(path, clockwise=clockwise, fix_winding=fix_winding)
         if simplified is not None and len(simplified) > 0:
             return simplified
     except pathops.PathOpsError:
@@ -223,6 +251,37 @@ def path_to_tt_glyph(path: pathops.Path, max_err: float = 1.0) -> Glyph:
             glyph.draw(apen2, None)
             assert apen2.value < 0, f"TrueType 外轮廓必须为顺时针（AreaPen={apen2.value}）"
     return glyph
+
+
+def path_to_cff_charstring(
+    path: pathops.Path,
+    width: float | None,
+    private: Any,
+    global_subrs: Any,
+) -> Any:
+    """
+    将 pathops.Path 直接转为 CFF Type 2 CharString（保留三次贝塞尔）：
+    - 经过 RoundingPen 整数化所有坐标
+    - 规范为逆时针外轮廓，写入后用 AreaPen 校验 > 0
+    """
+    norm_path = simplify_path(path, fix_winding=True, clockwise=False) if len(path) > 0 else path
+    t2_pen = T2CharStringPen(width=width, glyphSet=None)
+    if len(norm_path) > 0:
+        norm_path.draw(RoundingPen(t2_pen))
+    cs = t2_pen.getCharString(private=private, globalSubrs=global_subrs)
+    if len(norm_path) > 0:
+        apen = AreaPen(None)
+        cs.draw(apen)
+        if apen.value <= 0:
+            rev_path = pathops.Path(norm_path)
+            rev_path.reverse()
+            t2_pen2 = T2CharStringPen(width=width, glyphSet=None)
+            rev_path.draw(RoundingPen(t2_pen2))
+            cs = t2_pen2.getCharString(private=private, globalSubrs=global_subrs)
+            apen2 = AreaPen(None)
+            cs.draw(apen2)
+            assert apen2.value > 0, f"CFF 外轮廓必须为逆时针（AreaPen={apen2.value}）"
+    return cs
 
 
 def path_to_svg_d(path: pathops.Path, precision: int = 1) -> str:
@@ -324,21 +383,16 @@ def write_glyph_path(
     max_err: float = 1.0,
 ) -> str:
     """
-    将拼字路径作为全新字形追加到 glyphOrder 末尾：
+    将拼字路径作为全新字形追加到 glyphOrder 末尾（支持 TTF glyf 与 OTF CFF）：
     - 绝不覆盖已有字形
     - 继承来源字 A 的 hmtx 步进、vmtx 步进及 tsb 公式（new_tsb = donor_tsb + (donor_yMax - new_yMax)）
     - 写入后用 BoundsPen 实测回填 lsb = round(x0) 与新 yMax
-    - 同步补齐 hdmx / LTSH（若有），按需扩展 head 包围盒
+    - 同步补齐 hdmx / LTSH / VORG（若有），按需扩展 head 包围盒
     """
     ensure_writable_post(font)
     _preload_device_metrics(font)
-    glyf = font["glyf"]
     hmtx = font["hmtx"]
     upem = int(font["head"].unitsPerEm)
-
-    order = font.getGlyphOrder()
-    if glyph_name in order or glyph_name in glyf:
-        glyph_name = unique_glyph_name(font, glyph_name)
 
     donor_bounds = get_glyph_bounds(font, donor_glyph_name) if donor_glyph_name else None
     donor_aw = (
@@ -346,26 +400,73 @@ def write_glyph_path(
         if (donor_glyph_name and donor_glyph_name in hmtx.metrics)
         else upem
     )
-
-    glyph = path_to_tt_glyph(path, max_err=max_err)
-
-    order.append(glyph_name)
-    font.setGlyphOrder(order)
-    glyf[glyph_name] = glyph
-    glyph.recalcBounds(glyf)
-    # 先填入临时 hmtx/vmtx（getGlyphSet 要求 glyph_name 已存在于 metrics 中）
-    init_lsb = int(round(glyph.xMin)) if glyph.numberOfContours > 0 else 0
-    hmtx.metrics[glyph_name] = (donor_aw, init_lsb)
+    donor_vm = None
     if "vmtx" in font:
-        font["vmtx"].metrics[glyph_name] = (upem, 0)
+        vmtx_metrics = font["vmtx"].metrics
+        if donor_glyph_name and donor_glyph_name in vmtx_metrics:
+            donor_vm = vmtx_metrics[donor_glyph_name]
 
-    # 写入后用 BoundsPen 实测曲线包围盒并回填精确 lsb
+    order = list(font.getGlyphOrder())
+
+    if is_cff_font(font):
+        cff = font["CFF "].cff
+        top = cff.topDictIndex[0]
+        is_cid = hasattr(top, "ROS")
+        if is_cid:
+            glyph_name, new_cid = next_cid_glyph_name(font)
+            donor_gid = font.getGlyphID(donor_glyph_name) if (donor_glyph_name and donor_glyph_name in order) else 0
+            fd_idx = int(top.FDSelect[donor_gid])
+            priv = top.FDArray[fd_idx].Private
+        else:
+            if glyph_name in order:
+                glyph_name = unique_glyph_name(font, glyph_name)
+            fd_idx = None
+            priv = top.Private
+
+        nom_w = getattr(priv, "nominalWidthX", 0)
+        def_w = getattr(priv, "defaultWidthX", 0)
+        cs_width = None if donor_aw == def_w else (donor_aw - nom_w)
+        cs = path_to_cff_charstring(path, cs_width, priv, cff.GlobalSubrs)
+
+        order.append(glyph_name)
+        font.setGlyphOrder(order)
+        if glyph_name not in top.charset:
+            top.charset.append(glyph_name)
+        top.CharStrings.charStringsIndex.append(cs)
+        gid = len(top.CharStrings.charStringsIndex.items) - 1
+        top.CharStrings.charStrings[glyph_name] = gid
+        if is_cid and fd_idx is not None:
+            top.FDSelect.gidArray.append(fd_idx)
+            if hasattr(top, "CIDCount") and new_cid >= top.CIDCount:
+                top.CIDCount = new_cid + 1
+
+        hmtx.metrics[glyph_name] = (donor_aw, 0)
+        if "vmtx" in font:
+            font["vmtx"].metrics[glyph_name] = (upem, 0)
+        if "VORG" in font and donor_glyph_name and donor_glyph_name in font["VORG"].VOriginRecords:
+            font["VORG"].VOriginRecords[glyph_name] = font["VORG"].VOriginRecords[donor_glyph_name]
+    else:
+        glyf = font["glyf"]
+        if glyph_name in order or glyph_name in glyf:
+            glyph_name = unique_glyph_name(font, glyph_name)
+
+        glyph = path_to_tt_glyph(path, max_err=max_err)
+
+        order.append(glyph_name)
+        font.setGlyphOrder(order)
+        glyf[glyph_name] = glyph
+        glyph.recalcBounds(glyf)
+        init_lsb = int(round(glyph.xMin)) if glyph.numberOfContours > 0 else 0
+        hmtx.metrics[glyph_name] = (donor_aw, init_lsb)
+        if "vmtx" in font:
+            font["vmtx"].metrics[glyph_name] = (upem, 0)
+
+    # 写入后用 BoundsPen 实测曲线包围盒并回填精确 lsb / head / vmtx
     measured = get_glyph_bounds(font, glyph_name)
     if measured is not None:
         x0, y0, x1, y1 = measured
         lsb = int(round(x0))
         new_ymax = y1
-        # 按需扩展 head 全局包围盒，不缩小原有范围
         head = font["head"]
         head.xMin = min(int(head.xMin), int(math.floor(x0)))
         head.yMin = min(int(head.yMin), int(math.floor(y0)))
@@ -379,8 +480,8 @@ def write_glyph_path(
 
     if "vmtx" in font:
         vmtx_metrics = font["vmtx"].metrics
-        if donor_glyph_name and donor_glyph_name in vmtx_metrics:
-            donor_ah, donor_tsb = vmtx_metrics[donor_glyph_name]
+        if donor_vm is not None:
+            donor_ah, donor_tsb = donor_vm
         else:
             donor_ah, donor_tsb = upem, int(round(0.88 * upem - new_ymax))
         if measured is not None and donor_bounds is not None:

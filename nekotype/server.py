@@ -62,7 +62,8 @@ def list_system_ttf_fonts(query: str = "", limit: int = 80) -> list[dict[str, st
         except OSError:
             continue
         for p in entries:
-            if not p.is_file() or p.suffix.lower() != ".ttf":
+            sfx = p.suffix.lower()
+            if not p.is_file() or sfx not in (".ttf", ".otf"):
                 continue
             if q and q not in p.name.lower():
                 continue
@@ -74,6 +75,7 @@ def list_system_ttf_fonts(query: str = "", limit: int = 80) -> list[dict[str, st
             results.append({
                 "name": p.name,
                 "path": key,
+                "format": "OTF" if sfx == ".otf" else "TTF",
                 "folder": "用户字体" if str(d).startswith(str(Path.home())) else "系统字体",
                 "size_mb": f"{size_mb:.1f} MB",
             })
@@ -190,12 +192,14 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
                             bump_mode=bump_mode,
                             custom_family=custom_fam,
                         )
+                        ext = project.font_format
+                        mime = "font/otf" if ext == "otf" else "font/ttf"
                         hdr = {
                             "Content-Disposition": (
-                                f"attachment; filename=\"export.ttf\"; filename*=UTF-8''{quote(fname)}"
+                                f"attachment; filename=\"export.{ext}\"; filename*=UTF-8''{quote(fname)}"
                             )
                         }
-                        self._send_bytes(data, "font/ttf", extra_headers=hdr)
+                        self._send_bytes(data, mime, extra_headers=hdr)
                         project.mark_exported(fname)
                 else:
                     self._send_error_json(f"未知接口：{path}", HTTPStatus.NOT_FOUND)
@@ -222,10 +226,6 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
                             raise ValueError("请提供本地字体路径或选择示例字体。")
                     else:
                         fname = unquote(self.headers.get("X-Filename", "font.ttf"))
-                        if fname.lower().endswith(".otf"):
-                            raise ValueError(
-                                "检测到 .otf（CFF 轮廓）字体。NekoType 仅支持 .ttf（TrueType 轮廓），请先转成 .ttf 后再拖入。"
-                            )
                         data = self._read_body()
                         if not data:
                             raise ValueError("拖入的字体文件为空，请重新选择。")

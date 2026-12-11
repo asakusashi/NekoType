@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fontTools.misc.psCharStrings import T2WidthExtractor
 from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
@@ -106,18 +107,32 @@ def _check_outlines(orig_font: TTFont, new_font: TTFont, added_glyphs: list[str]
     allowed_y1 = max(em_top, float(o_head.yMax))
 
     gs = new_font.getGlyphSet()
-    glyf = new_font["glyf"]
-    for gn in added_glyphs:
-        g = glyf[gn]
-        if g.numberOfContours > 0:
-            for x, y in g.coordinates:
-                if not (isinstance(x, int) and isinstance(y, int)):
-                    errs.append(f"{gn}: 非整数坐标 ({x}, {y})")
-                    break
+    is_otf = "CFF " in new_font and "glyf" not in new_font
+
+    if is_otf:
+        cff = new_font["CFF "].cff
+        top = cff.topDictIndex[0]
+        is_cid = hasattr(top, "ROS")
+        for gn in added_glyphs:
             apen = AreaPen(gs)
             gs[gn].draw(apen)
-            if apen.value >= 0:
-                errs.append(f"{gn}: AreaPen={apen.value:.1f} >= 0（非顺时针外轮廓）")
+            if apen.value != 0 and apen.value <= 0:
+                errs.append(f"{gn}: AreaPen={apen.value:.1f} <= 0（CFF 外轮廓应为逆时针 > 0）")
+            if is_cid:
+                priv = top.FDArray[int(top.FDSelect[new_font.getGlyphID(gn)])].Private
+            else:
+                priv = top.Private
+            ext = T2WidthExtractor(
+                getattr(priv, "Subrs", []),
+                cff.GlobalSubrs,
+                getattr(priv, "nominalWidthX", 0),
+                getattr(priv, "defaultWidthX", 0),
+            )
+            ext.execute(top.CharStrings[gn])
+            t2_w = getattr(ext, "width", None)
+            hmtx_w = new_font["hmtx"].metrics[gn][0]
+            if t2_w is None or int(round(t2_w)) != int(hmtx_w):
+                errs.append(f"{gn}: T2Width ({t2_w}) != hmtx ({hmtx_w})")
             bp = BoundsPen(gs)
             gs[gn].draw(bp)
             if bp.bounds:
@@ -126,6 +141,27 @@ def _check_outlines(orig_font: TTFont, new_font: TTFont, added_glyphs: list[str]
                     errs.append(
                         f"{gn}: 包围盒 {(x0, y0, x1, y1)} 超出允许字身框 [{allowed_x0}, {allowed_y0}, {allowed_x1}, {allowed_y1}]"
                     )
+    else:
+        glyf = new_font["glyf"]
+        for gn in added_glyphs:
+            g = glyf[gn]
+            if g.numberOfContours > 0:
+                for x, y in g.coordinates:
+                    if not (isinstance(x, int) and isinstance(y, int)):
+                        errs.append(f"{gn}: 非整数坐标 ({x}, {y})")
+                        break
+                apen = AreaPen(gs)
+                gs[gn].draw(apen)
+                if apen.value >= 0:
+                    errs.append(f"{gn}: AreaPen={apen.value:.1f} >= 0（非顺时针外轮廓）")
+                bp = BoundsPen(gs)
+                gs[gn].draw(bp)
+                if bp.bounds:
+                    x0, y0, x1, y1 = bp.bounds
+                    if x0 < allowed_x0 - 2 or x1 > allowed_x1 + 2 or y0 < allowed_y0 - 2 or y1 > allowed_y1 + 2:
+                        errs.append(
+                            f"{gn}: 包围盒 {(x0, y0, x1, y1)} 超出允许字身框 [{allowed_x0}, {allowed_y0}, {allowed_x1}, {allowed_y1}]"
+                        )
     status = "PASS" if not errs else "FAIL"
     return status, errs
 

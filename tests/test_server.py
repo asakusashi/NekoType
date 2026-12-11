@@ -44,10 +44,10 @@ class TestNekoTypeServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("野猫拼字台", html.decode("utf-8"))
 
-        # 2. 拒绝 OTF
-        code, payload = self._req("POST", "/api/font/open", raw=b"OTTOdummy", headers={"X-Filename": "bad.otf"})
+        # 2. 拒绝无效/损坏字体数据
+        code, payload = self._req("POST", "/api/font/open", raw=b"BADDATA", headers={"X-Filename": "bad.ttf"})
         self.assertEqual(code, 400)
-        self.assertIn(".ttf", json.loads(payload)["error"])
+        self.assertIn("无法识别", json.loads(payload)["error"])
 
         # 3. 载入示例字体
         code, payload = self._req("POST", "/api/font/open", body={"demo": True})
@@ -129,6 +129,56 @@ class TestNekoTypeServer(unittest.TestCase):
         code, rec_bytes = self._req("GET", "/api/export?kind=recipe")
         self.assertEqual(code, 200)
         self.assertIn("stitches", json.loads(rec_bytes))
+
+    def test_otf_upload_and_export_flow(self) -> None:
+        import io
+        import pathops
+        from fontTools.fontBuilder import FontBuilder
+        from fontTools.pens.t2CharStringPen import T2CharStringPen
+        from fontTools.ttLib import TTFont
+        from nekotype.core.demo_font import get_demo_font_bytes
+
+        ttf = TTFont(io.BytesIO(get_demo_font_bytes()))
+        order = ttf.getGlyphOrder()
+        cmap = ttf.getBestCmap() or {}
+        gs = ttf.getGlyphSet()
+        charstrings = {}
+        for gn in order:
+            p = pathops.Path()
+            gs[gn].draw(p.getPen())
+            p = pathops.simplify(p, clockwise=False, fix_winding=True) if len(p) > 0 else p
+            pen = T2CharStringPen(ttf["hmtx"].metrics[gn][0], None)
+            if len(p) > 0:
+                p.draw(pen)
+            charstrings[gn] = pen.getCharString()
+
+        fb = FontBuilder(1000, isTTF=False)
+        fb.setupGlyphOrder(order)
+        fb.setupCharacterMap(cmap)
+        fb.setupCFF("SrvOTF-Reg", {"FullName": "Srv OTF"}, charstrings, {"nominalWidthX": 0, "defaultWidthX": 0})
+        fb.setupHorizontalMetrics({gn: ttf["hmtx"].metrics[gn] for gn in order})
+        fb.setupHorizontalHeader(ascent=880, descent=-120)
+        fb.setupNameTable({"familyName": "Srv OTF", "styleName": "Regular"})
+        fb.setupOS2()
+        fb.setupPost()
+        fb.setupHead(fontRevision=1.0, created=3800000000, modified=3800000000)
+        buf = io.BytesIO()
+        fb.font.save(buf)
+
+        code, payload = self._req("POST", "/api/font/open", raw=buf.getvalue(), headers={"X-Filename": "Srv.otf"})
+        self.assertEqual(code, 200)
+        st = json.loads(payload)
+        self.assertEqual(st["basic"]["font_format"], "otf")
+
+        code, _ = self._req("POST", "/api/stitch/confirm", body={
+            "char": "姐",
+            "spec": {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True},
+        })
+        self.assertEqual(code, 200)
+
+        code, otf_bytes = self._req("GET", "/api/export?kind=ttf&rename=0")
+        self.assertEqual(code, 200)
+        self.assertTrue(otf_bytes.startswith(b"OTTO"))
 
 
 if __name__ == "__main__":

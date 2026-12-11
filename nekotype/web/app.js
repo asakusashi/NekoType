@@ -197,9 +197,10 @@
     const stitches = st.recipe?.stitches || {};
     const count = Object.keys(stitches).length;
     const hasUnsaved = Boolean(st.dirty && count > 0);
+    const fmtLabel = b.font_format === "otf" ? (b.is_cid ? "OTF · CID" : "OTF") : "TTF";
     badgeArea.innerHTML = `
       <span class="pill"><strong>${escapeHtml(b.family)}</strong> · ${escapeHtml(b.subfamily)}</span>
-      <span class="pill pill-muted">${b.num_glyphs} 字形 · v${escapeHtml(b.font_revision)}</span>
+      <span class="pill pill-muted">${fmtLabel} · ${b.num_glyphs} 字形 · v${escapeHtml(b.font_revision)}</span>
       <span class="pill ${b.has_vmtx ? "pill-ok" : "pill-muted"}">${b.has_vmtx ? "含竖排度量" : "横排字体"}</span>
       <span class="pill pill-ok">已拼 ${count} 字</span>
       ${hasUnsaved ? `<span class="pill pill-dirty">● 有 ${count} 字未导出</span>` : ""}
@@ -953,7 +954,7 @@
         <div class="check-row"><span>版本号变化</span><strong>v${escapeHtml(preview.orig_revision)} → v${escapeHtml(preview.new_revision)}</strong></div>
       `;
       $("btn-do-export").disabled = false;
-      $("btn-do-export").textContent = "确认导出 TTF";
+      $("btn-do-export").textContent = "确认导出字体";
       $("modal-export-confirm").classList.remove("hidden");
       setStatus("导出前自检通过，请核对确认清单并选择保存位置");
     } catch (err) {
@@ -1087,10 +1088,6 @@
 
   async function uploadFontFile(file) {
     if (!file) return;
-    if (file.name.toLowerCase().endsWith(".otf")) {
-      setStatus("检测到 .otf 字体：NekoType 仅支持 .ttf（TrueType 轮廓）以保证最小侵入不失真，请先转成 .ttf 后再试。", true);
-      return;
-    }
     try {
       setStatus(`正在读取 ${file.name}……`);
       const buf = await file.arrayBuffer();
@@ -1126,19 +1123,19 @@
 
   async function refreshSystemFonts(q) {
     const box = $("sysfonts-list");
-    box.innerHTML = '<div class="muted-empty">正在扫描本机 .ttf 字体……</div>';
+    box.innerHTML = '<div class="muted-empty">正在扫描本机字体（.ttf / .otf）……</div>';
     try {
       const data = await api(`/api/state?fonts=1&q=${encodeURIComponent(q)}`);
       const list = data.system_fonts || [];
       box.innerHTML = "";
       if (!list.length) {
-        box.innerHTML = '<div class="muted-empty">没有找到匹配的 .ttf 字体</div>';
+        box.innerHTML = '<div class="muted-empty">没有找到匹配的 .ttf / .otf 字体</div>';
         return;
       }
       list.forEach((f) => {
         const row = document.createElement("div");
         row.className = "sysfont-row";
-        row.innerHTML = `<span><strong>${escapeHtml(f.name)}</strong> <small class="muted-small">${escapeHtml(f.folder)}</small></span><span class="muted-small">${escapeHtml(f.size_mb)}</span>`;
+        row.innerHTML = `<span><strong>${escapeHtml(f.name)}</strong> <small class="muted-small">${escapeHtml(f.format || "TTF")} · ${escapeHtml(f.folder)}</small></span><span class="muted-small">${escapeHtml(f.size_mb)}</span>`;
         row.addEventListener("click", async () => {
           $("modal-sysfonts").classList.add("hidden");
           setStatus(`正在打开 ${f.name}……`);

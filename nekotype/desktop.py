@@ -50,7 +50,7 @@ class DesktopBridge:
         res = self.window.create_file_dialog(
             _dialog_type(self._wv, "open"),
             allow_multiple=False,
-            file_types=("TrueType 字体 (*.ttf)", "所有文件 (*.*)"),
+            file_types=("字体文件 (*.ttf;*.otf)", "所有文件 (*.*)"),
         )
         fpath = _first_path(res)
         if not fpath:
@@ -95,19 +95,21 @@ class DesktopBridge:
         if not Path(init_dir).is_dir() or not os.access(init_dir, os.W_OK):
             init_dir = str(Path.home() / "Desktop")
 
+        ext = self._project.font_format
+        filter_label = "OpenType 字体 (*.otf)" if ext == "otf" else "TrueType 字体 (*.ttf)"
         res = self.window.create_file_dialog(
             _dialog_type(self._wv, "save"),
             directory=init_dir,
             save_filename=default_name,
-            file_types=("TrueType 字体 (*.ttf)",),
+            file_types=(filter_label,),
         )
         fpath = _first_path(res)
         if not fpath:
             return {"cancelled": True}
 
         out_path = Path(fpath)
-        if out_path.suffix.lower() != ".ttf":
-            out_path = out_path.with_suffix(".ttf")
+        if out_path.suffix.lower() != f".{ext}":
+            out_path = out_path.with_suffix(f".{ext}")
 
         # 永不覆盖原字体文件
         if self._project.orig_path:
