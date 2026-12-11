@@ -1,144 +1,22 @@
 """
-导出自检与底线校验模块（verify）
-保证 NekoType 对原字体的修改严格限定在白名单范围内：
-- 原有字形索引、轮廓、hmtx、vmtx 完全未改动
-- GSUB / GPOS / OS/2 / fpgm / prep / cvt  / gasp / kern 二进制完全未改动
-- vhea / hhea 除 numberOf*Metrics 外完全未改动
-- head.modified 未改动；改名关闭时 name 表和 head.fontRevision 未改动
-- cmap 原有码位与 IVS（format 14）未改动
-- hdmx / LTSH 保留并补齐新字形
-- 新增字形坐标全整数且 TrueType 外轮廓为顺时针（AreaPen < 0）
-- SFNT 整文件校验和为 0xb1b0afba
+拼字台自检模块（stitch/verify）：
+调用 shared.sfnt_check 通用工具校验拼字导出仅新增字形，原有表、字形、索引、度量一字不动。
 """
 
 from __future__ import annotations
 
 import io
-import struct
 from typing import Any
 
-from fontTools.misc.psCharStrings import T2WidthExtractor
-from fontTools.pens.areaPen import AreaPen
 from fontTools.ttLib import TTFont
 
-PROTECTED_BINARY_TABLES = (
-    "GSUB",
-    "GPOS",
-    "OS/2",
-    "fpgm",
-    "prep",
-    "cvt ",
-    "gasp",
-    "kern",
+from nekotype.shared.sfnt_check import (
+    PROTECTED_BINARY_TABLES,
+    check_new_glyph_outline,
+    glyph_signature,
+    header_fields_except,
+    verify_sfnt_checksum,
 )
-
-EXPECTED_SFNT_CHECKSUM = 0xB1B0AFBA
-
-
-def verify_sfnt_checksum(font_bytes: bytes) -> tuple[bool, int]:
-    """计算 SFNT 整文件 32-bit 校验和，标准值应为 0xb1b0afba。"""
-    pad_len = (-len(font_bytes)) % 4
-    padded = font_bytes + (b"\x00" * pad_len)
-    total = 0
-    for (val,) in struct.iter_unpack(">I", padded):
-        total = (total + val) & 0xFFFFFFFF
-    return (total == EXPECTED_SFNT_CHECKSUM, total)
-
-
-def _glyph_signature(font: TTFont, gname: str) -> Any:
-    """提取 TrueType 字形的结构签名，用于精确比对原有字形是否未被改动。"""
-    glyf = font["glyf"]
-    g = glyf[gname]
-    n_contours = int(g.numberOfContours)
-    if n_contours == 0:
-        return ("empty",)
-    if g.isComposite():
-        comps = tuple(
-            (
-                c.glyphName,
-                getattr(c, "x", None),
-                getattr(c, "y", None),
-                getattr(c, "transform", None),
-                getattr(c, "firstPt", None),
-                getattr(c, "secondPt", None),
-                c.flags,
-            )
-            for c in g.components
-        )
-        return (
-            "composite",
-            comps,
-            getattr(g, "xMin", 0),
-            getattr(g, "yMin", 0),
-            getattr(g, "xMax", 0),
-            getattr(g, "yMax", 0),
-            getattr(g, "program", None).getBytecode() if getattr(g, "program", None) else b"",
-        )
-    return (
-        "simple",
-        n_contours,
-        tuple(g.endPtsOfContours),
-        tuple(tuple(pt) for pt in g.coordinates),
-        tuple(g.flags),
-        getattr(g, "xMin", 0),
-        getattr(g, "yMin", 0),
-        getattr(g, "xMax", 0),
-        getattr(g, "yMax", 0),
-        getattr(g, "program", None).getBytecode() if getattr(g, "program", None) else b"",
-    )
-
-
-def _header_fields_except(tbl: Any, exclude: set[str]) -> dict[str, Any]:
-    return {
-        k: v
-        for k, v in vars(tbl).items()
-        if k not in exclude and not k.startswith("_")
-    }
-
-
-def _check_glyph_geometry_integer_and_clockwise(font: TTFont, gname: str) -> list[str]:
-    errs: list[str] = []
-    if "CFF " in font and "glyf" not in font:
-        gs = font.getGlyphSet()
-        apen = AreaPen(gs)
-        gs[gname].draw(apen)
-        if apen.value != 0 and apen.value <= 0:
-            errs.append(f"新增 OTF 字形 {gname} 轮廓方向异常（AreaPen={apen.value:.1f}，CFF 外轮廓应 > 0）")
-        # 校验 T2WidthExtractor 宽度与 hmtx 误差为 0
-        cff = font["CFF "].cff
-        top = cff.topDictIndex[0]
-        cs = top.CharStrings[gname]
-        if hasattr(top, "ROS"):
-            gid = font.getGlyphID(gname)
-            priv = top.FDArray[int(top.FDSelect[gid])].Private
-        else:
-            priv = top.Private
-        ext = T2WidthExtractor(
-            getattr(priv, "Subrs", []),
-            cff.GlobalSubrs,
-            getattr(priv, "nominalWidthX", 0),
-            getattr(priv, "defaultWidthX", 0),
-        )
-        ext.execute(cs)
-        t2_w = getattr(ext, "width", None)
-        hmtx_w = font["hmtx"].metrics[gname][0]
-        if t2_w is None or int(round(t2_w)) != int(hmtx_w):
-            errs.append(f"新增 OTF 字形 {gname} CharString 宽度 ({t2_w}) 与 hmtx ({hmtx_w}) 不一致")
-        return errs
-
-    glyf = font["glyf"]
-    g = glyf[gname]
-    if g.numberOfContours > 0:
-        for x, y in g.coordinates:
-            if not (isinstance(x, int) and isinstance(y, int)):
-                errs.append(f"新增字形 {gname} 存在非整数坐标 ({x}, {y})")
-                break
-        gs = font.getGlyphSet()
-        apen = AreaPen(gs)
-        gs[gname].draw(apen)
-        if apen.value >= 0:
-            errs.append(f"新增字形 {gname} 轮廓方向异常（AreaPen={apen.value:.1f}，TrueType 外轮廓应 < 0）")
-    return errs
 
 
 def verify_untouched(
@@ -156,7 +34,6 @@ def verify_untouched(
     replaced = set(replaced_codepoints or set())
     expected_added = list(added_glyphs or [])
 
-    # 1. SFNT 整文件校验和
     cs_ok, cs_val = verify_sfnt_checksum(new_bytes)
     if not cs_ok:
         errors.append(f"SFNT 整文件校验和错误：0x{cs_val:08x}（应为 0xb1b0afba）")
@@ -175,7 +52,6 @@ def verify_untouched(
 
     is_cid = orig_is_otf and hasattr(orig["CFF "].cff.topDictIndex[0], "ROS")
 
-    # 2. glyphOrder 与 maxp.numGlyphs
     orig_order = list(orig.getGlyphOrder())
     new_order = list(new.getGlyphOrder())
     n_orig = len(orig_order)
@@ -199,7 +75,6 @@ def verify_untouched(
             f"maxp.numGlyphs ({new['maxp'].numGlyphs}) 与 glyphOrder 长度 ({len(new_order)}) 不一致"
         )
 
-    # 3. 原有字形轮廓、hmtx、vmtx（及 OTF 的 FDSelect / VORG）
     orig_hmtx = orig["hmtx"].metrics
     new_hmtx = new["hmtx"].metrics
     orig_vmtx = orig["vmtx"].metrics if "vmtx" in orig else None
@@ -254,7 +129,7 @@ def verify_untouched(
             if gn not in new["glyf"]:
                 changed_outline.append(gn)
                 continue
-            if _glyph_signature(orig, gn) != _glyph_signature(new, gn):
+            if glyph_signature(orig, gn) != glyph_signature(new, gn):
                 changed_outline.append(gn)
             if orig_hmtx.get(gn) != new_hmtx.get(gn):
                 changed_hmtx.append(gn)
@@ -269,7 +144,6 @@ def verify_untouched(
     if changed_vmtx:
         errors.append(f"原有字形 vmtx 度量被修改（共 {len(changed_vmtx)} 个，示例：{changed_vmtx[:5]}）")
 
-    # 4. 受保护表的二进制比对
     for tag in PROTECTED_BINARY_TABLES:
         in_orig = tag in orig
         in_new = tag in new
@@ -279,21 +153,19 @@ def verify_untouched(
         if in_orig and orig.getTableData(tag) != new.getTableData(tag):
             errors.append(f"受保护表 {tag} 二进制内容被修改")
 
-    # 5. hhea / vhea 除 numberOf*Metrics 外的字段
     if "hhea" in orig and "hhea" in new:
-        h_orig = _header_fields_except(orig["hhea"], {"numberOfHMetrics", "tableTag"})
-        h_new = _header_fields_except(new["hhea"], {"numberOfHMetrics", "tableTag"})
+        h_orig = header_fields_except(orig["hhea"], {"numberOfHMetrics", "tableTag"})
+        h_new = header_fields_except(new["hhea"], {"numberOfHMetrics", "tableTag"})
         if h_orig != h_new:
             errors.append("hhea 表除 numberOfHMetrics 外的字段被修改")
     if ("vhea" in orig) != ("vhea" in new):
         errors.append("vhea 表的存在性发生了变化")
     elif "vhea" in orig and "vhea" in new:
-        v_orig = _header_fields_except(orig["vhea"], {"numberOfVMetrics", "tableTag"})
-        v_new = _header_fields_except(new["vhea"], {"numberOfVMetrics", "tableTag"})
+        v_orig = header_fields_except(orig["vhea"], {"numberOfVMetrics", "tableTag"})
+        v_new = header_fields_except(new["vhea"], {"numberOfVMetrics", "tableTag"})
         if v_orig != v_new:
             errors.append("vhea 表除 numberOfVMetrics 外的字段被修改")
 
-    # 6. head 时间戳与（未改名时）fontRevision / name 表
     if orig["head"].modified != new["head"].modified:
         errors.append(f"head.modified 被修改（{orig['head'].modified} -> {new['head'].modified}）")
     if orig["head"].created != new["head"].created:
@@ -309,7 +181,6 @@ def verify_untouched(
         if orig_is_otf and orig["CFF "].cff.fontNames != new["CFF "].cff.fontNames:
             errors.append("未开启改名开关，但 CFF fontNames 被修改")
 
-    # 7. post 格式保留检查
     if "post" in orig and "post" in new:
         orig_fmt = float(orig["post"].formatType)
         new_fmt = float(new["post"].formatType)
@@ -318,7 +189,6 @@ def verify_untouched(
         elif orig_fmt == 2.0 and new_fmt != 2.0:
             errors.append(f"post 2.0 格式被篡改为 {new_fmt}")
 
-    # 8. cmap 原有码位与 IVS（format 14）
     orig_best = orig.getBestCmap() or {}
     new_best = new.getBestCmap() or {}
     changed_cmap: list[str] = []
@@ -339,7 +209,6 @@ def verify_untouched(
             if t1.uvsDict != t2.uvsDict:
                 errors.append("IVS（cmap format 14）条目内容或数量被修改")
 
-    # 9. hdmx / LTSH
     if "hdmx" in orig:
         if "hdmx" not in new:
             errors.append("原字体存在 hdmx 表，但新字体缺失")
@@ -375,9 +244,8 @@ def verify_untouched(
                     errors.append(f"LTSH 缺少新增字形 {gn} 的 yPel 条目")
                     break
 
-    # 10. 新增字形轮廓检查
     for gn in actual_added:
-        errors.extend(_check_glyph_geometry_integer_and_clockwise(new, gn))
+        errors.extend(check_new_glyph_outline(new, gn))
 
     summary = {
         "font_format": "otf" if orig_is_otf else "ttf",

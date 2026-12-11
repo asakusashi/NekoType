@@ -115,7 +115,7 @@ def detect_replay_conflicts(font: TTFont, recipe: dict[str, Any]) -> list[dict[s
     - 来源字 donor_a / donor_b 在当前字体缺失
     - 手动轮廓索引越界
     """
-    from nekotype.core.glyph_ops import glyph_to_contours
+    from nekotype.shared.glyph_ops import glyph_to_contours
 
     cmap = font.getBestCmap() or {}
     conflicts: list[dict[str, Any]] = []

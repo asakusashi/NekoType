@@ -16,9 +16,10 @@ from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
 
 import pathops
 
-from nekotype.core.demo_font import get_demo_font_bytes
-from nekotype.core.project import FontProject
-from nekotype.core.verify import verify_sfnt_checksum, verify_untouched
+from nekotype.shared.sfnt_check import verify_sfnt_checksum
+from nekotype.stitch.demo_font import get_demo_font_bytes
+from nekotype.stitch.project import StitchProject as FontProject
+from nekotype.stitch.verify import verify_untouched
 
 
 def _build_rich_synthetic_ttf(post_format: float = 2.0) -> bytes:
@@ -284,7 +285,8 @@ class TestNekoTypeCore(unittest.TestCase):
     def test_export_cache_dirty_tracking_and_desktop_bridge(self) -> None:
         import tempfile
         import types
-        from nekotype.desktop import DesktopBridge
+        from nekotype.repair.project import RepairProject
+        from nekotype.shell.desktop import DesktopBridge
 
         proj = FontProject()
         proj.load_demo_font()
@@ -308,7 +310,7 @@ class TestNekoTypeCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_ttf = Path(tmp) / "exported_test.ttf"
             fake_wv = types.SimpleNamespace(OPEN_DIALOG=10, SAVE_DIALOG=30)
-            bridge = DesktopBridge(proj, fake_wv)
+            bridge = DesktopBridge(proj, RepairProject(), fake_wv)
             bridge.window = types.SimpleNamespace(
                 create_file_dialog=lambda *_args, **_kw: str(out_ttf)
             )

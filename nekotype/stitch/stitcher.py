@@ -18,7 +18,7 @@ import pathops
 from fontTools.ttLib import TTFont
 
 from nekotype import get_data_dir
-from nekotype.core.glyph_ops import (
+from nekotype.shared.glyph_ops import (
     add_cmap_mapping,
     get_ink_projection,
     get_path_bounds,

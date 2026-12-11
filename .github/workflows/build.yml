@@ -34,21 +34,29 @@ jobs:
           python - <<'PY'
           import tempfile
           from pathlib import Path
-          from nekotype.core.demo_font import get_demo_font_bytes
-          from nekotype.core.project import FontProject
+          from nekotype.repair.project import RepairProject
+          from nekotype.stitch.demo_font import get_demo_font_bytes
+          from nekotype.stitch.project import StitchProject
           from tools.release_check import run_release_check
 
           with tempfile.TemporaryDirectory() as tmp:
               orig = Path(tmp) / "demo.ttf"
               out = Path(tmp) / "demo_out.ttf"
               orig.write_bytes(get_demo_font_bytes())
-              proj = FontProject()
+              proj = StitchProject()
               proj.load_font_file(orig)
               proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
               b, _, _ = proj.export_ttf_bytes(rename_enabled=True, bump_mode="minor")
               out.write_bytes(b)
               res = run_release_check(orig, out, renamed=True, stitched_chars=["姐"], strict=False)
               assert res["ok"], res
+              rproj = RepairProject()
+              rproj.load_demo_font()
+              rb0, _, rr0 = rproj.export_font_bytes()
+              assert rb0 == rproj.orig_bytes and rr0["verify"]["passed"]
+              rproj.apply_recommended()
+              rb1, _, rr1 = rproj.export_font_bytes()
+              assert rr1["verify"]["passed"], rr1["verify"]["errors"]
               print("Release smoke check PASS:", res["sha256"])
           PY
 
@@ -109,8 +117,8 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            **野猫拼字台（NekoType）** 预编译免安装版
-            > 咲良田的野猫汉化组制作 · 用字体自己的偏旁补缺字（最小侵入 TTF 拼字工具）
+            **野猫字台（NekoType）** — 拼字台 × 修字台 预编译免安装版
+            > 咲良田的野猫汉化组制作 · 最小侵入 TTF/OTF 补缺字与 OpenType 竖排修复桌面工具
 
             - **macOS (Apple Silicon)**：解压 `NekoType-macOS-arm64.zip` 后打开 `NekoType.app`（首次若提示未签名，在「右键 → 打开」或系统设置「隐私与安全性」中放行即可）。
             - **Windows (x64)**：解压 `NekoType-Windows-x64.zip` 后双击 `NekoType.exe`（需系统自带 Edge WebView2）。

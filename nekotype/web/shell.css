@@ -1,0 +1,127 @@
+/* 野猫字台 共用壳层样式（双台切换顶栏与面板容器） */
+.shell-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 8px 18px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  position: relative;
+  z-index: 20;
+}
+
+.shell-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.shell-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--accent);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 16px;
+  letter-spacing: 0;
+  box-shadow: 0 2px 6px rgba(201, 74, 56, 0.28);
+}
+
+.shell-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.shell-title small {
+  font-weight: 500;
+  color: var(--muted);
+  margin-left: 4px;
+  font-size: 12px;
+}
+
+.shell-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.shell-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: #ede6d8;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+
+.shell-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 16px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.shell-tab-btn:hover {
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.shell-tab-btn.active {
+  background: var(--card);
+  color: var(--accent);
+  box-shadow: 0 1px 3px rgba(31, 28, 24, 0.12);
+}
+
+.tab-dirty-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.tab-dirty-dot.hidden {
+  display: none;
+}
+
+.shell-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tab-panel {
+  display: none;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.tab-panel.active {
+  display: flex;
+}
+
+.shell-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.tab-panel .app-shell {
+  height: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}

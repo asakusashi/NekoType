@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nekotype"
-version = "0.2.0"
-description = "野猫拼字台（NekoType）— 用字体自己的偏旁补缺字、最小侵入 TrueType 拼字工具（咲良田的野猫汉化组制作）"
+version = "0.3.0"
+description = "野猫字台（NekoType）— 拼字台 × 修字台，最小侵入 TTF/OTF 补缺字与 OpenType 竖排修复工具（咲良田的野猫汉化组制作）"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [
@@ -29,4 +29,4 @@ nekotype = "nekotype.__main__:main"
 include = ["nekotype*"]
 
 [tool.setuptools.package-data]
-nekotype = ["data/*", "web/*"]
+nekotype = ["data/*", "web/*", "web/stitch/*", "web/repair/*"]

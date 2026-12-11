@@ -6,8 +6,8 @@ import unittest
 import urllib.error
 import urllib.request
 
-from nekotype.core.project import FontProject
-from nekotype.server import create_server
+from nekotype.shell.server import create_server
+from nekotype.stitch.project import StitchProject as FontProject
 
 
 class TestNekoTypeServer(unittest.TestCase):
@@ -42,15 +42,17 @@ class TestNekoTypeServer(unittest.TestCase):
         # 1. 静态首页
         code, html = self._req("GET", "/")
         self.assertEqual(code, 200)
-        self.assertIn("野猫拼字台", html.decode("utf-8"))
+        self.assertIn("野猫字台", html.decode("utf-8"))
+        self.assertIn("拼字台", html.decode("utf-8"))
+        self.assertIn("修字台", html.decode("utf-8"))
 
         # 2. 拒绝无效/损坏字体数据
-        code, payload = self._req("POST", "/api/font/open", raw=b"BADDATA", headers={"X-Filename": "bad.ttf"})
+        code, payload = self._req("POST", "/api/stitch/font/open", raw=b"BADDATA", headers={"X-Filename": "bad.ttf"})
         self.assertEqual(code, 400)
         self.assertIn("无法识别", json.loads(payload)["error"])
 
         # 3. 载入示例字体
-        code, payload = self._req("POST", "/api/font/open", body={"demo": True})
+        code, payload = self._req("POST", "/api/stitch/font/open", body={"demo": True})
         self.assertEqual(code, 200)
         st = json.loads(payload)
         self.assertTrue(st["loaded"])
@@ -107,26 +109,26 @@ class TestNekoTypeServer(unittest.TestCase):
         self.assertIn("姐", json.loads(payload)["recipe"]["stitches"])
 
         # 8. 导出自检预览（不清除 dirty）+ 下载 TTF（清除 dirty）+ 下载记录
-        code, payload = self._req("POST", "/api/export", body={"action": "preview", "rename_enabled": True})
+        code, payload = self._req("POST", "/api/stitch/export", body={"action": "preview", "rename_enabled": True})
         self.assertEqual(code, 200)
         exp_prev = json.loads(payload)
         self.assertTrue(exp_prev["verify"]["ok"])
 
-        code, st_payload = self._req("GET", "/api/state")
+        code, st_payload = self._req("GET", "/api/stitch/state")
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(st_payload)["dirty"])
 
-        code, ttf_bytes = self._req("GET", "/api/export?kind=ttf&rename=0")
+        code, ttf_bytes = self._req("GET", "/api/stitch/export?kind=ttf&rename=0")
         self.assertEqual(code, 200)
         self.assertTrue(ttf_bytes.startswith(b"\x00\x01\x00\x00"))
 
-        code, st_payload2 = self._req("GET", "/api/state")
+        code, st_payload2 = self._req("GET", "/api/stitch/state")
         self.assertEqual(code, 200)
         st2 = json.loads(st_payload2)
         self.assertFalse(st2["dirty"])
         self.assertTrue(st2["last_exported_path"])
 
-        code, rec_bytes = self._req("GET", "/api/export?kind=recipe")
+        code, rec_bytes = self._req("GET", "/api/stitch/export?kind=recipe")
         self.assertEqual(code, 200)
         self.assertIn("stitches", json.loads(rec_bytes))
 
@@ -136,7 +138,7 @@ class TestNekoTypeServer(unittest.TestCase):
         from fontTools.fontBuilder import FontBuilder
         from fontTools.pens.t2CharStringPen import T2CharStringPen
         from fontTools.ttLib import TTFont
-        from nekotype.core.demo_font import get_demo_font_bytes
+        from nekotype.stitch.demo_font import get_demo_font_bytes
 
         ttf = TTFont(io.BytesIO(get_demo_font_bytes()))
         order = ttf.getGlyphOrder()
@@ -165,7 +167,7 @@ class TestNekoTypeServer(unittest.TestCase):
         buf = io.BytesIO()
         fb.font.save(buf)
 
-        code, payload = self._req("POST", "/api/font/open", raw=buf.getvalue(), headers={"X-Filename": "Srv.otf"})
+        code, payload = self._req("POST", "/api/stitch/font/open", raw=buf.getvalue(), headers={"X-Filename": "Srv.otf"})
         self.assertEqual(code, 200)
         st = json.loads(payload)
         self.assertEqual(st["basic"]["font_format"], "otf")
@@ -176,7 +178,7 @@ class TestNekoTypeServer(unittest.TestCase):
         })
         self.assertEqual(code, 200)
 
-        code, otf_bytes = self._req("GET", "/api/export?kind=ttf&rename=0")
+        code, otf_bytes = self._req("GET", "/api/stitch/export?kind=ttf&rename=0")
         self.assertEqual(code, 200)
         self.assertTrue(otf_bytes.startswith(b"OTTO"))
 

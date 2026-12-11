@@ -33,7 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nekotype.core.verify import verify_sfnt_checksum, verify_untouched
+from nekotype.shared.sfnt_check import verify_sfnt_checksum
+from nekotype.stitch.verify import verify_untouched
 
 REGRESSION_TEXT = "—— 〜〜 ～～ …… ！？ ！！ ？！ ！！！「测试排版」"
 REGRESSION_FEATURE_SETS: list[dict[str, bool]] = [

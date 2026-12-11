@@ -170,6 +170,30 @@ def scale_path(
     return transform_path(path, t)
 
 
+def rotate_path_rigid(
+    path: pathops.Path,
+    deg_ccw: float,
+    pivot: tuple[float, float] = (0.0, 0.0),
+) -> pathops.Path:
+    """刚体旋转（行列式 +1，正值为逆时针，-90 为顺时针 90°；严禁切变）。"""
+    if abs(deg_ccw) < 1e-5 or len(path) == 0:
+        return pathops.Path(path)
+    px, py = pivot
+    rad = math.radians(deg_ccw)
+    t = Transform().translate(px, py).rotate(rad).translate(-px, -py)
+    return transform_path(path, t)
+
+
+def compensate_stroke_x(path: pathops.Path, delta_x: float) -> pathops.Path:
+    """水平笔画粗细补偿（左右微移与原轮廓求并集，避免竖笔横向压缩后变细）。"""
+    if delta_x <= 0.8 or len(path) == 0:
+        return pathops.Path(path)
+    half = min(delta_x / 2.0, 22.0)
+    left = translate_path(path, -half, 0.0)
+    right = translate_path(path, half, 0.0)
+    return union_paths([left, path, right], simplify=True)
+
+
 def simplify_path(
     path: pathops.Path,
     fix_winding: bool = True,
@@ -381,6 +405,7 @@ def write_glyph_path(
     path: pathops.Path,
     donor_glyph_name: str | None = None,
     max_err: float = 1.0,
+    advance_width: int | None = None,
 ) -> str:
     """
     将拼字路径作为全新字形追加到 glyphOrder 末尾（支持 TTF glyf 与 OTF CFF）：
@@ -395,11 +420,12 @@ def write_glyph_path(
     upem = int(font["head"].unitsPerEm)
 
     donor_bounds = get_glyph_bounds(font, donor_glyph_name) if donor_glyph_name else None
-    donor_aw = (
-        int(hmtx.metrics[donor_glyph_name][0])
-        if (donor_glyph_name and donor_glyph_name in hmtx.metrics)
-        else upem
-    )
+    if advance_width is not None:
+        donor_aw = int(advance_width)
+    elif donor_glyph_name and donor_glyph_name in hmtx.metrics:
+        donor_aw = int(hmtx.metrics[donor_glyph_name][0])
+    else:
+        donor_aw = upem
     donor_vm = None
     if "vmtx" in font:
         vmtx_metrics = font["vmtx"].metrics
@@ -597,3 +623,72 @@ def get_ink_projection(
                 mark_seg(cur, start)
                 cur = start
     return hist
+
+
+def glyph_to_svg_d(font: TTFont, glyph_name: str, precision: int = 1) -> str:
+    """直接将字体中某字形导出为 SVG path `d` 字符串。"""
+    gs = font.getGlyphSet()
+    if glyph_name not in gs:
+        return ""
+    fmt = f"%.{precision}f"
+    pen = SVGPathPen(gs, ntos=lambda v: _fmt_num(v, fmt))
+    gs[glyph_name].draw(pen)
+    return pen.getCommands()
+
+
+def translate_glyph_in_place(font: TTFont, glyph_name: str, dx: float, dy: float) -> tuple[int, int]:
+    """
+    原地整数平移一个 TrueType 字形轮廓点（不重新拟合曲线），返回实际平移 (idx_x, idx_y)。
+    同时更新 hmtx 的 lsb = round(xMin)；不触碰 vmtx。
+    """
+    idx_x = int(round(dx))
+    idx_y = int(round(dy))
+    if idx_x == 0 and idx_y == 0:
+        return (0, 0)
+    if "glyf" not in font:
+        return (0, 0)
+    glyf = font["glyf"]
+    if glyph_name not in glyf:
+        return (0, 0)
+    g = glyf[glyph_name]
+    if g.isComposite():
+        for comp in g.components:
+            cx, cy = getattr(comp, "x", 0), getattr(comp, "y", 0)
+            comp.x = cx + idx_x
+            comp.y = cy + idx_y
+    elif g.numberOfContours > 0:
+        g.coordinates.translate((idx_x, idx_y))
+    g.recalcBounds(glyf)
+    aw, _ = font["hmtx"].metrics[glyph_name]
+    lsb = int(round(g.xMin)) if g.numberOfContours != 0 else 0
+    font["hmtx"].metrics[glyph_name] = (aw, lsb)
+    return (idx_x, idx_y)
+
+
+def estimate_stroke_thickness(font: TTFont, glyph_names: Sequence[str]) -> list[float]:
+    """通过 轮廓总面积 / (总周长 / 2) 估算每个汉字的平均笔画粗细（用于风格识别）。"""
+    estimates: list[float] = []
+    for gn in glyph_names:
+        p = glyph_to_path(font, gn)
+        if len(p) == 0:
+            continue
+        total_area = 0.0
+        total_perim = 0.0
+        for sub in p.contours:
+            total_area += _approx_contour_area(sub)
+            cur = None
+            start = None
+            for verb, pts in sub:
+                if verb == pathops.PathVerb.MOVE:
+                    cur = pts[0]
+                    start = pts[0]
+                elif verb in (pathops.PathVerb.LINE, pathops.PathVerb.QUAD, pathops.PathVerb.CUBIC) and cur is not None:
+                    end = pts[-1]
+                    total_perim += math.hypot(end[0] - cur[0], end[1] - cur[1])
+                    cur = end
+                elif verb == pathops.PathVerb.CLOSE and cur is not None and start is not None:
+                    total_perim += math.hypot(start[0] - cur[0], start[1] - cur[1])
+                    cur = start
+        if total_perim > 50.0 and abs(total_area) > 100.0:
+            estimates.append(abs(total_area) / (total_perim * 0.5))
+    return estimates

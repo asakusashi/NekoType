@@ -103,7 +103,7 @@
         if (item.path) {
           try {
             setStatus(`正在打开 ${item.name}……`);
-            const st = await postJson("/api/font/open", { path: item.path });
+            const st = await postJson("/api/stitch/font/open", { path: item.path });
             onFontLoaded(st);
           } catch (err) {
             setStatus(err.message, true);
@@ -228,6 +228,9 @@
     renderStitchedList();
     syncExportOptionsUI();
     saveAutosave(st);
+    window.dispatchEvent(new CustomEvent("nekotype:tab-dirty", {
+      detail: { tab: "stitch", dirty: Boolean(st && st.loaded && st.dirty && Object.keys(st.recipe?.stitches || {}).length > 0) },
+    }));
   }
 
   function syncExportOptionsUI() {
@@ -931,7 +934,7 @@
 
     try {
       setStatus("正在运行导出前自检……");
-      const preview = await postJson("/api/export", {
+      const preview = await postJson("/api/stitch/export", {
         action: "preview",
         export: {
           rename_enabled: $("chk-rename").checked,
@@ -995,7 +998,7 @@
           throw new Error(res.error || "导出写入文件失败");
         }
         $("modal-export-confirm").classList.add("hidden");
-        const latest = await api("/api/state");
+        const latest = await api("/api/stitch/state");
         state.appState = latest;
         renderWorkspaceState();
         showExportDoneModal(res, false);
@@ -1004,14 +1007,14 @@
       }
 
       // 浏览器模式：fetch 校验响应并生成下载
-      const preview = await postJson("/api/export", { action: "preview", export: opts });
+      const preview = await postJson("/api/stitch/export", { action: "preview", export: opts });
       const qs = new URLSearchParams({
         kind: "ttf",
         rename: opts.rename_enabled ? "1" : "0",
         bump: opts.bump_mode,
         family: opts.custom_family_name,
       });
-      const resp = await fetch(`/api/export?${qs.toString()}`);
+      const resp = await fetch(`/api/stitch/export?${qs.toString()}`);
       if (!resp.ok) {
         let msg = `导出下载失败 (${resp.status})`;
         try {
@@ -1034,7 +1037,7 @@
       setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
 
       $("modal-export-confirm").classList.add("hidden");
-      const latest = await api("/api/state");
+      const latest = await api("/api/stitch/state");
       state.appState = latest;
       renderWorkspaceState();
       showExportDoneModal(preview, true);
@@ -1091,7 +1094,7 @@
     try {
       setStatus(`正在读取 ${file.name}……`);
       const buf = await file.arrayBuffer();
-      const st = await api("/api/font/open", {
+      const st = await api("/api/stitch/font/open", {
         method: "POST",
         headers: { "X-Filename": encodeURIComponent(file.name) },
         body: buf,
@@ -1117,6 +1120,7 @@
   }
 
   async function openSystemFontsModal() {
+    window.__NEKO_SYSFONT_TARGET = "stitch";
     $("modal-sysfonts").classList.remove("hidden");
     await refreshSystemFonts("");
   }
@@ -1125,7 +1129,7 @@
     const box = $("sysfonts-list");
     box.innerHTML = '<div class="muted-empty">正在扫描本机字体（.ttf / .otf）……</div>';
     try {
-      const data = await api(`/api/state?fonts=1&q=${encodeURIComponent(q)}`);
+      const data = await api(`/api/stitch/state?fonts=1&q=${encodeURIComponent(q)}`);
       const list = data.system_fonts || [];
       box.innerHTML = "";
       if (!list.length) {
@@ -1138,8 +1142,12 @@
         row.innerHTML = `<span><strong>${escapeHtml(f.name)}</strong> <small class="muted-small">${escapeHtml(f.format || "TTF")} · ${escapeHtml(f.folder)}</small></span><span class="muted-small">${escapeHtml(f.size_mb)}</span>`;
         row.addEventListener("click", async () => {
           $("modal-sysfonts").classList.add("hidden");
+          if (window.__NEKO_SYSFONT_TARGET === "repair" && window.NekoRepair?.openFontByPath) {
+            await window.NekoRepair.openFontByPath(f.path, f.name);
+            return;
+          }
           setStatus(`正在打开 ${f.name}……`);
-          const st = await postJson("/api/font/open", { path: f.path });
+          const st = await postJson("/api/stitch/font/open", { path: f.path });
           onFontLoaded(st);
         });
         box.appendChild(row);
@@ -1148,6 +1156,12 @@
       box.innerHTML = `<div class="muted-empty">${escapeHtml(err.message)}</div>`;
     }
   }
+
+  window.NekoShellOpenSysFonts = async function (targetTab) {
+    window.__NEKO_SYSFONT_TARGET = targetTab || "stitch";
+    $("modal-sysfonts").classList.remove("hidden");
+    await refreshSystemFonts("");
+  };
 
   // ===== 绑定事件与快捷键 =====
   function bindEvents() {
@@ -1161,7 +1175,7 @@
 
     $("btn-empty-demo").addEventListener("click", async () => {
       try {
-        const st = await postJson("/api/font/open", { demo: true });
+        const st = await postJson("/api/stitch/font/open", { demo: true });
         onFontLoaded(st);
       } catch (err) {
         setStatus(err.message, true);
@@ -1172,26 +1186,10 @@
     $("btn-empty-sys").addEventListener("click", openSystemFontsModal);
     $("input-sysfont-q").addEventListener("input", (e) => refreshSystemFonts(e.target.value));
 
-    // 拖拽载入字体
-    let dragCounter = 0;
-    window.addEventListener("dragenter", (e) => {
-      e.preventDefault();
-      dragCounter++;
-      $("drop-overlay").classList.remove("hidden");
-    });
-    window.addEventListener("dragleave", (e) => {
-      e.preventDefault();
-      dragCounter = Math.max(0, dragCounter - 1);
-      if (dragCounter === 0) $("drop-overlay").classList.add("hidden");
-    });
-    window.addEventListener("dragover", (e) => e.preventDefault());
-    window.addEventListener("drop", (e) => {
-      e.preventDefault();
-      dragCounter = 0;
-      $("drop-overlay").classList.add("hidden");
-      const file = e.dataTransfer?.files?.[0];
-      if (file) uploadFontFile(file);
-    });
+    // 拖放文件转发回调暴露给共用壳层
+    window.NekoStitch = {
+      openDroppedFile: uploadFontFile,
+    };
 
     // 自动保存恢复
     $("btn-restore-autosave").addEventListener("click", async () => {
@@ -1251,7 +1249,7 @@
         return;
       }
       const a = document.createElement("a");
-      a.href = "/api/export?kind=recipe";
+      a.href = "/api/stitch/export?kind=recipe";
       a.click();
     });
 
@@ -1430,8 +1428,9 @@
     });
     $("btn-shortcuts").addEventListener("click", () => $("modal-shortcuts").classList.toggle("hidden"));
 
-    // 全局快捷键
+    // 全局快捷键（仅拼字台激活时生效）
     window.addEventListener("keydown", async (e) => {
+      if (window.__NEKO_ACTIVE_TAB && window.__NEKO_ACTIVE_TAB !== "stitch") return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
@@ -1508,7 +1507,7 @@
       });
     }
     try {
-      const st = await api("/api/state");
+      const st = await api("/api/stitch/state");
       if (st.loaded) onFontLoaded(st);
     } catch {}
   }
