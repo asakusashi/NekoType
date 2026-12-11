@@ -30,6 +30,8 @@
     },
     donorContours: { a: null, b: null },
     previewData: null,
+    refChar: "",
+    viewingExisting: false,
     pendingAutosave: null,
     lastExportedPath: "",
   };
@@ -155,6 +157,10 @@
     state.candidates = [];
     state.selectedCandIdx = -1;
     state.previewData = null;
+    state.refChar = "";
+    state.viewingExisting = false;
+    if ($("input-ref-char")) $("input-ref-char").value = "";
+    if ($("ref-status-msg")) $("ref-status-msg").textContent = "";
 
     renderWorkspaceState();
     recordRecentFont(st);
@@ -391,6 +397,7 @@
       if (res.op) setManualOp(res.op);
       if (res.part_a) $("input-part-a").value = res.part_a;
       if (res.part_b) $("input-part-b").value = res.part_b;
+      populateManualDonorOptions(res);
 
       const hint = $("ids-fallback-hint");
       if (!res.supported) {
@@ -406,12 +413,24 @@
       renderCandidatesGrid();
 
       if (existingSpec) {
+        state.viewingExisting = false;
         applySpecToEditor(existingSpec);
       } else if (state.candidates.length > 0) {
+        state.viewingExisting = false;
         pickCandidate(0);
-      } else {
+      } else if (res.existing_glyph) {
+        state.selectedCandIdx = -1;
+        state.viewingExisting = true;
         $("btn-confirm-stitch").disabled = true;
-        clearPreview();
+        updatePreview();
+      } else {
+        state.viewingExisting = false;
+        $("btn-confirm-stitch").disabled = true;
+        if (state.refChar) {
+          updatePreview();
+        } else {
+          clearPreview();
+        }
       }
       $("review-actions").classList.toggle("hidden", !state.appState?.recipe?.stitches?.[ch]);
     } catch (err) {
@@ -419,21 +438,108 @@
     }
   }
 
+  function populateManualDonorOptions(res) {
+    const fill = (id, list) => {
+      const dl = $(id);
+      if (!dl) return;
+      dl.innerHTML = "";
+      (list || []).forEach((ch) => {
+        const opt = document.createElement("option");
+        opt.value = ch;
+        dl.appendChild(opt);
+      });
+    };
+    fill("datalist-donors-a", res.donors_a);
+    fill("datalist-donors-b", res.donors_b);
+    if (res.donors_a?.length && !$("input-manual-donor-a").value.trim()) {
+      $("input-manual-donor-a").value = res.donors_a[0];
+    }
+    if (res.donors_b?.length && !$("input-manual-donor-b").value.trim()) {
+      $("input-manual-donor-b").value = res.donors_b[0];
+    }
+  }
+
   function setManualOp(op) {
     state.spec.op = op === "⿱" ? "⿱" : "⿰";
     $("op-lr").classList.toggle("active", state.spec.op === "⿰");
     $("op-tb").classList.toggle("active", state.spec.op === "⿱");
+    if ($("mid-op-lr")) $("mid-op-lr").classList.toggle("active", state.spec.op === "⿰");
+    if ($("mid-op-tb")) $("mid-op-tb").classList.toggle("active", state.spec.op === "⿱");
+  }
+
+  function setReferenceChar(ch) {
+    const val = (ch || "").trim();
+    state.refChar = val ? val[0] : "";
+    if ($("input-ref-char")) $("input-ref-char").value = state.refChar;
+    if (state.refChar && $("chk-ref-overlay")) $("chk-ref-overlay").checked = true;
+    updatePreview();
+    if (state.refChar) {
+      setStatus(`已将「${state.refChar}」设为参考叠影，切换缺字时会继续保留方便对齐位置`);
+    } else {
+      if ($("ref-status-msg")) $("ref-status-msg").textContent = "";
+    }
   }
 
   function renderCandidatesGrid() {
     const grid = $("candidates-grid");
     grid.innerHTML = "";
-    if (!state.candidates.length) {
-      grid.innerHTML = '<div class="grid-placeholder">当前没有现成候选。请在左上角切换「左右 / 上下」，并填入两个包含对应偏旁的字点「重拼」。</div>';
+    const existing = state.candMeta?.existing_glyph;
+    if (!existing && !state.candidates.length) {
+      grid.innerHTML = '<div class="grid-placeholder">当前没有现成候选。可以直接在上方「手选两字拼」填入字体里任意两个字来拼，或在左侧切换「左右 / 上下」拆字。</div>';
       return;
     }
     const upem = state.candMeta?.upem || 1000;
     const emTop = 0.88 * upem;
+
+    // 第一位：如果原字体已有该字，置顶显示（支持查看原字及一键「设为参考」）
+    if (existing) {
+      const card = document.createElement("div");
+      card.className = "cand-card cand-existing" + (state.viewingExisting ? " active" : "");
+
+      const rank = document.createElement("span");
+      rank.className = "cand-rank";
+      rank.textContent = "原";
+
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", "cand-svg");
+      svg.setAttribute("viewBox", `0 ${-emTop} ${upem} ${upem}`);
+      const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      g.setAttribute("transform", "scale(1, -1)");
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      p.setAttribute("d", existing.svg_d || "");
+      p.setAttribute("fill", "#1f1c18");
+      g.appendChild(p);
+      svg.appendChild(g);
+
+      const meta = document.createElement("div");
+      meta.className = "cand-meta";
+      const lbl = document.createElement("span");
+      lbl.className = "badge-existing";
+      lbl.textContent = `已有「${existing.char}」`;
+
+      const refBtn = document.createElement("button");
+      refBtn.className = "cand-ref-btn";
+      refBtn.textContent = "设为参考";
+      refBtn.title = `把「${existing.char}」叠到右侧大图作对齐参考`;
+      refBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setReferenceChar(existing.char);
+      });
+
+      meta.appendChild(lbl);
+      meta.appendChild(refBtn);
+      card.appendChild(rank);
+      card.appendChild(svg);
+      card.appendChild(meta);
+      card.addEventListener("click", () => {
+        state.selectedCandIdx = -1;
+        state.viewingExisting = true;
+        renderCandidatesGrid();
+        updatePreview();
+        setStatus(`正在预览原字体已有字「${existing.char}」（点右下角「设为参考」或切换其他缺字可继续对齐）`);
+      });
+      grid.appendChild(card);
+    }
 
     state.candidates.forEach((c, idx) => {
       const card = document.createElement("div");
@@ -492,6 +598,7 @@
   function pickCandidate(idx) {
     if (idx < 0 || idx >= state.candidates.length) return;
     state.selectedCandIdx = idx;
+    state.viewingExisting = false;
     const c = state.candidates[idx];
     const spec = {
       op: c.op,
@@ -507,6 +614,10 @@
       offset_b: 0,
       allow_replace: $("chk-allow-replace").checked,
     };
+    $("input-manual-donor-a").value = c.donor_a;
+    $("input-manual-donor-b").value = c.donor_b;
+    $("chk-manual-whole-a").checked = Boolean(c.whole_a);
+    $("chk-manual-whole-b").checked = Boolean(c.whole_b);
     renderCandidatesGrid();
     applySpecToEditor(spec, c.sticky);
   }
@@ -605,14 +716,26 @@
   }
 
   async function updatePreview() {
-    if (!state.spec.donor_a || !state.spec.donor_b) return;
+    const hasPair = Boolean(state.spec.donor_a && state.spec.donor_b);
+    if (!hasPair && !state.viewingExisting && !state.refChar) return;
     try {
       const data = await postJson("/api/stitch/preview", {
         char: state.targetChar,
-        spec: state.spec,
+        spec: hasPair ? state.spec : {},
         sample_text: $("input-script-text").value,
+        ref_char: state.refChar,
       });
       state.previewData = data;
+      const refMsg = $("ref-status-msg");
+      if (refMsg) {
+        if (data.ref_glyph && !data.ref_glyph.exists) {
+          refMsg.textContent = `原字体无「${data.ref_glyph.char}」`;
+        } else if (data.ref_glyph && data.ref_glyph.exists) {
+          refMsg.textContent = `叠影：「${data.ref_glyph.char}」`;
+        } else {
+          refMsg.textContent = "";
+        }
+      }
       renderPreviewSVG();
       renderContrastAndSentence();
     } catch (err) {
@@ -628,6 +751,8 @@
     const emBottom = d.em_bottom ?? (emTop - upem);
     const dark = $("chk-dark-preview").checked;
     const showGuides = $("chk-guides").checked;
+    const showRef = Boolean($("chk-ref-overlay")?.checked);
+    const refOpacity = Number($("slider-ref-opacity")?.value || 0.32);
 
     $("preview-stage").classList.toggle("dark", dark);
     $("small-preview-box").classList.toggle("hidden", !$("chk-small-preview").checked);
@@ -638,6 +763,7 @@
     const strokeGuide = dark ? "rgba(255,255,255,0.18)" : "rgba(31,28,24,0.16)";
     const fillA = dark ? "#f4f4f5" : "#1f1c18";
     const fillB = dark ? "#60a5fa" : "#2d6a8e";
+    const fillRef = dark ? "#f472b6" : "#e11d48";
 
     let html = "";
     if (showGuides) {
@@ -654,10 +780,17 @@
       html += `</g>`;
     }
 
-    // 主部件渲染 + 可点击轮廓交互层
+    // 底层：参考叠影 + 主部件轮廓
     html += `<g transform="scale(1, -1)">`;
-    html += `<path d="${d.svg_a || ""}" fill="${fillA}" style="cursor:pointer" data-part="a" />`;
-    html += `<path d="${d.svg_b || ""}" fill="${fillB}" style="cursor:pointer" data-part="b" />`;
+    if (showRef && d.ref_glyph?.exists && d.ref_glyph.svg_d) {
+      html += `<path d="${d.ref_glyph.svg_d}" fill="${fillRef}" fill-opacity="${refOpacity}" style="pointer-events:none" />`;
+    }
+    if (state.viewingExisting && d.existing_svg) {
+      html += `<path d="${d.existing_svg}" fill="${fillA}" />`;
+    } else {
+      html += `<path d="${d.svg_a || ""}" fill="${fillA}" style="cursor:pointer" data-part="a" />`;
+      html += `<path d="${d.svg_b || ""}" fill="${fillB}" style="cursor:pointer" data-part="b" />`;
+    }
     html += `</g>`;
     svg.innerHTML = html;
 
@@ -666,7 +799,6 @@
       el.addEventListener("click", () => {
         const part = el.getAttribute("data-part");
         if (part === "a" || part === "b") {
-          // 切换到该部件微调并展开轮廓分组方便微调
           state.tweakPart = part;
           syncTweakSlidersUI();
           $("contours-drawer").open = true;
@@ -676,7 +808,10 @@
     });
 
     // 小字号预览
-    const smallHtml = `<g transform="scale(1,-1)"><path d="${d.svg_a || ""}" fill="${fillA}" /><path d="${d.svg_b || ""}" fill="${fillA}" /></g>`;
+    const smallInner = (state.viewingExisting && d.existing_svg)
+      ? `<path d="${d.existing_svg}" fill="${fillA}" />`
+      : `<path d="${d.svg_a || ""}" fill="${fillA}" /><path d="${d.svg_b || ""}" fill="${fillA}" />`;
+    const smallHtml = `<g transform="scale(1,-1)">${smallInner}</g>`;
     ["small-preview-svg-24", "small-preview-svg-16"].forEach((sid) => {
       const s = $(sid);
       s.setAttribute("viewBox", `0 ${-emTop} ${upem} ${upem}`);
@@ -702,7 +837,11 @@
     (d.contrast_chars || []).forEach((rc) => {
       addCell(`<path d="${rc.svg_d}" fill="#1f1c18" />`, false);
     });
-    addCell(`<path d="${d.svg_a || ""}" fill="#1f1c18" /><path d="${d.svg_b || ""}" fill="#2d6a8e" />`, true);
+    if (state.viewingExisting && d.existing_svg) {
+      addCell(`<path d="${d.existing_svg}" fill="#1f1c18" />`, true);
+    } else {
+      addCell(`<path d="${d.svg_a || ""}" fill="#1f1c18" /><path d="${d.svg_b || ""}" fill="#2d6a8e" />`, true);
+    }
 
     // 横排与竖排台词预览
     const seq = d.sentence_glyphs || [];
@@ -1050,8 +1189,8 @@
       }
     });
 
-    ["op-lr", "op-tb"].forEach((id) => {
-      $(id).addEventListener("click", () => setManualOp($(id).dataset.op));
+    ["op-lr", "op-tb", "mid-op-lr", "mid-op-tb"].forEach((id) => {
+      if ($(id)) $(id).addEventListener("click", () => setManualOp($(id).dataset.op));
     });
     $("btn-manual-apply").addEventListener("click", () => {
       const ch = $("input-target-char").value.trim();
@@ -1063,6 +1202,55 @@
       }
       selectTargetChar(ch[0], null, `${state.spec.op}${a[0]}${b[0]}`);
     });
+
+    // 中栏直接指定任意两个字拼接
+    const triggerManualPair = () => {
+      const da = $("input-manual-donor-a").value.trim();
+      const db = $("input-manual-donor-b").value.trim();
+      if (!da || !db) {
+        setStatus("请在「手选两字拼」中填入两个存在于当前字体的字", true);
+        return;
+      }
+      state.selectedCandIdx = -1;
+      state.viewingExisting = false;
+      renderCandidatesGrid();
+      applySpecToEditor({
+        op: state.spec.op,
+        donor_a: da[0],
+        donor_b: db[0],
+        contours_a: null,
+        contours_b: null,
+        whole_a: $("chk-manual-whole-a").checked,
+        whole_b: $("chk-manual-whole-b").checked,
+        scale_a: 1.0,
+        offset_a: 0,
+        scale_b: 1.0,
+        offset_b: 0,
+        allow_replace: $("chk-allow-replace").checked,
+      }, false);
+      setStatus(`已切换为手动组合：${da[0]} + ${db[0]}`);
+    };
+    $("btn-manual-pair").addEventListener("click", triggerManualPair);
+    ["input-manual-donor-a", "input-manual-donor-b"].forEach((id) => {
+      $(id).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          triggerManualPair();
+        }
+      });
+    });
+
+    // 参考字叠影
+    $("input-ref-char").addEventListener("change", (e) => setReferenceChar(e.target.value));
+    $("input-ref-char").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        setReferenceChar(e.target.value);
+      }
+    });
+    $("chk-ref-overlay").addEventListener("change", renderPreviewSVG);
+    $("slider-ref-opacity").addEventListener("input", renderPreviewSVG);
+    $("btn-clear-ref").addEventListener("click", () => setReferenceChar(""));
 
     $("btn-scan-text").addEventListener("click", scanScriptText);
     $("btn-batch-auto").addEventListener("click", batchAutoApplyFirst);

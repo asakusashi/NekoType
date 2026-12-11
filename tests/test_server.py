@@ -67,14 +67,23 @@ class TestNekoTypeServer(unittest.TestCase):
         cands = json.loads(payload)["candidates"]
         self.assertGreater(len(cands), 0)
 
-        # 6. 预览 & 轮廓
+        # 6. 预览（含参考叠影 ref_char）& 已有字候选 & 轮廓
+        code, payload = self._req("POST", "/api/stitch/candidates", body={"char": "好"})
+        self.assertEqual(code, 200)
+        ex_res = json.loads(payload)
+        self.assertTrue(ex_res["exists_in_font"])
+        self.assertTrue(ex_res["existing_glyph"]["svg_d"])
+
         code, payload = self._req("POST", "/api/stitch/preview", body={
             "char": "姐",
             "spec": {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True},
+            "ref_char": "好",
         })
         self.assertEqual(code, 200)
         prev = json.loads(payload)
         self.assertTrue(prev["ok"])
+        self.assertTrue(prev["ref_glyph"]["exists"])
+        self.assertTrue(prev["ref_glyph"]["svg_d"])
         self.assertGreater(len(prev["contrast_chars"]), 0)
 
         code, payload = self._req("POST", "/api/stitch/contours", body={"char": "妈", "op": "⿰"})

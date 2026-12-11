@@ -457,6 +457,15 @@ def generate_candidates(
     cmap = font.getBestCmap() or {}
     db = get_ids_db()
 
+    exists_in_font = len(target_char) == 1 and ord(target_char) in cmap
+    existing_glyph: dict[str, Any] | None = None
+    if exists_in_font:
+        ex_g = cmap[ord(target_char)]
+        existing_glyph = {
+            "char": target_char,
+            "svg_d": path_to_svg_d(glyph_to_path(font, ex_g)),
+        }
+
     all_ids = db.lookup(target_char)
     ids_expr = (ids_override or "").strip()
     if not ids_expr:
@@ -466,7 +475,9 @@ def generate_candidates(
     if not parsed:
         return {
             "char": target_char,
-            "exists_in_font": len(target_char) == 1 and ord(target_char) in cmap,
+            "exists_in_font": exists_in_font,
+            "existing_glyph": existing_glyph,
+            "upem": upem,
             "ids": ids_expr,
             "ids_options": all_ids,
             "supported": False,
@@ -574,7 +585,8 @@ def generate_candidates(
 
     return {
         "char": target_char,
-        "exists_in_font": len(target_char) == 1 and ord(target_char) in cmap,
+        "exists_in_font": exists_in_font,
+        "existing_glyph": existing_glyph,
         "ids": f"{op}{part_a}{part_b}",
         "op": op,
         "part_a": part_a,

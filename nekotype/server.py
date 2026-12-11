@@ -251,7 +251,13 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
                     spec = body.get("spec", {})
                     target_char = str(body.get("char", "")).strip()
                     sample_text = str(body.get("sample_text", ""))
-                    res = project.stitch_preview(spec, target_char=target_char, sample_text=sample_text)
+                    ref_char = str(body.get("ref_char", "")).strip()
+                    res = project.stitch_preview(
+                        spec,
+                        target_char=target_char,
+                        sample_text=sample_text,
+                        ref_char=ref_char,
+                    )
                     self._send_json({"ok": True, **res})
 
                 elif path == "/api/stitch/contours":

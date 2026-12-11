@@ -164,6 +164,30 @@
               </label>
             </div>
           </div>
+
+          <!-- 手动任选两个字拼接 -->
+          <div class="manual-pair-bar" title="直接指定当前字体里的任意两个字来拼接，支持从候选来源下拉选择或手动输入">
+            <span class="manual-pair-label">手选两字拼</span>
+            <div class="seg-group" role="group" aria-label="手动拼接结构">
+              <button id="mid-op-lr" class="seg-btn active" data-op="⿰">左右</button>
+              <button id="mid-op-tb" class="seg-btn" data-op="⿱">上下</button>
+            </div>
+            <input id="input-manual-donor-a" class="part-input" list="datalist-donors-a" type="text" maxlength="2" placeholder="字 A" title="左/上部件来源字（字体中需存在）" />
+            <label class="toggle-chip" title="直接整字压缩作为左/上部件">
+              <input id="chk-manual-whole-a" type="checkbox" />
+              <span>整字</span>
+            </label>
+            <span class="plus-sign">+</span>
+            <input id="input-manual-donor-b" class="part-input" list="datalist-donors-b" type="text" maxlength="2" placeholder="字 B" title="右/下部件来源字（字体中需存在）" />
+            <label class="toggle-chip" title="直接整字压缩作为右/下部件">
+              <input id="chk-manual-whole-b" type="checkbox" />
+              <span>整字</span>
+            </label>
+            <button id="btn-manual-pair" class="btn btn-secondary btn-sm">用这两字拼</button>
+            <datalist id="datalist-donors-a"></datalist>
+            <datalist id="datalist-donors-b"></datalist>
+          </div>
+
           <div id="candidates-grid" class="candidates-grid">
             <div class="grid-placeholder">在左侧输入或点选一个缺字后，这里会列出用当前字体偏旁拼出的 16 种候选。</div>
           </div>
@@ -202,6 +226,18 @@
             </div>
           </div>
           <div class="preview-tip">提示：直接点击大图上的任意笔画轮廓，可切换它属于「左/上」还是「右/下」部件。</div>
+
+          <!-- 参考字叠影（例如用 鐗 参考对齐 鐧 的偏旁位置） -->
+          <div class="ref-overlay-bar" title="把字体里已有的字半透明叠在大图底层，方便对齐偏旁高低与左右位置（切换缺字时保留）">
+            <label class="toggle-chip">
+              <input id="chk-ref-overlay" type="checkbox" checked />
+              <span>参考叠影</span>
+            </label>
+            <input id="input-ref-char" class="part-input ref-input" type="text" maxlength="2" placeholder="如 鐗" title="输入字体里已有的参考字，按回车或失焦生效" />
+            <input id="slider-ref-opacity" class="ref-opacity-slider" type="range" min="0.1" max="0.7" step="0.05" value="0.32" title="参考叠影透明度" />
+            <button id="btn-clear-ref" class="btn btn-ghost btn-sm" title="清除参考叠影字">清除</button>
+            <span id="ref-status-msg" class="muted-small"></span>
+          </div>
 
           <!-- 2 个微调滑块 + 切换微调对象 + 数字输入 + 双击恢复默认 -->
           <div class="tweak-panel">

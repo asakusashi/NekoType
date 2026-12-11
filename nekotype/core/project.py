@@ -359,8 +359,9 @@ class FontProject:
         spec: dict[str, Any],
         target_char: str = "",
         sample_text: str = "",
+        ref_char: str = "",
     ) -> dict[str, Any]:
-        """预览不做布尔并集；同时返回同字体常用字对比与台词横/竖排预览。"""
+        """预览不做布尔并集；同时返回参考字叠影、同字体常用字对比与台词横/竖排预览。"""
         with self._lock:
             self._require_loaded()
             assert self._orig_font is not None
@@ -368,15 +369,38 @@ class FontProject:
             upem = int(font["head"].unitsPerEm)
             em_top = round(0.88 * upem, 1)
             em_bottom = round(em_top - upem, 1)
+            cmap = font.getBestCmap() or {}
 
-            norm_spec = normalize_stitch_spec(spec)
-            _, info = compose_stitched_path(font, norm_spec, do_union=False)
+            norm_spec = normalize_stitch_spec(spec or {})
+            if norm_spec["donor_a"] or norm_spec["donor_b"]:
+                _, info = compose_stitched_path(font, norm_spec, do_union=False)
+            else:
+                info = {"ok": True, "svg_a": "", "svg_b": "", "svg_merged": ""}
             info["upem"] = upem
             info["em_top"] = em_top
             info["em_bottom"] = em_bottom
 
+            # 目标字在原字体中若已存在，附带其原轮廓供前端预览原字
+            if len(target_char) == 1 and ord(target_char) in cmap:
+                info["existing_svg"] = _glyph_svg_d(font, cmap[ord(target_char)])
+            else:
+                info["existing_svg"] = ""
+
+            # 参考叠影字（可来自原字体任意已有字，例如 鐗）
+            rc = (ref_char or "").strip()
+            if len(rc) == 1:
+                if ord(rc) in cmap:
+                    info["ref_glyph"] = {
+                        "char": rc,
+                        "exists": True,
+                        "svg_d": _glyph_svg_d(font, cmap[ord(rc)]),
+                    }
+                else:
+                    info["ref_glyph"] = {"char": rc, "exists": False, "svg_d": ""}
+            else:
+                info["ref_glyph"] = None
+
             # 同字体常用对照字
-            cmap = font.getBestCmap() or {}
             ref_glyphs: list[dict[str, Any]] = []
             for ch in REFERENCE_CONTRAST_CHARS:
                 if ch == target_char or ord(ch) not in cmap:
@@ -402,7 +426,7 @@ class FontProject:
             line_glyphs: list[dict[str, Any]] = []
             hmtx = font["hmtx"].metrics
             for ch in line[:12]:
-                if ch == target_char and info.get("ok"):
+                if ch == target_char and info.get("ok") and (info.get("svg_a") or info.get("svg_b")):
                     line_glyphs.append({
                         "char": ch,
                         "is_target": True,

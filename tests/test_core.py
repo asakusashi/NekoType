@@ -241,6 +241,42 @@ class TestNekoTypeCore(unittest.TestCase):
         proj.redo()
         self.assertEqual(len(proj.recipe["stitches"]), 1)
 
+    def test_existing_glyph_candidate_and_ref_overlay(self) -> None:
+        proj = FontProject()
+        proj.load_demo_font()
+
+        # 已有字「好」：无论能否自动拆，都应返回 existing_glyph 供候选区置顶展示
+        res_existing = proj.stitch_candidates("好")
+        self.assertTrue(res_existing["exists_in_font"])
+        self.assertIsNotNone(res_existing["existing_glyph"])
+        self.assertEqual(res_existing["existing_glyph"]["char"], "好")
+        self.assertTrue(res_existing["existing_glyph"]["svg_d"])
+
+        # 已有字「我」（非左右/上下结构）也必须返回 existing_glyph
+        res_nonbin = proj.stitch_candidates("我")
+        self.assertTrue(res_nonbin["exists_in_font"])
+        self.assertIsNotNone(res_nonbin["existing_glyph"])
+        self.assertTrue(res_nonbin["existing_glyph"]["svg_d"])
+
+        # 精调预览支持任意已有参考字叠影（ref_char），以及缺失参考字提示
+        prev_with_ref = proj.stitch_preview(
+            {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True},
+            target_char="姐",
+            ref_char="好",
+        )
+        self.assertTrue(prev_with_ref["ok"])
+        self.assertTrue(prev_with_ref["ref_glyph"]["exists"])
+        self.assertTrue(prev_with_ref["ref_glyph"]["svg_d"])
+
+        prev_missing_ref = proj.stitch_preview(
+            {},
+            target_char="好",
+            ref_char="龘",
+        )
+        self.assertTrue(prev_missing_ref["ok"])
+        self.assertFalse(prev_missing_ref["ref_glyph"]["exists"])
+        self.assertTrue(prev_missing_ref["existing_svg"])
+
 
 if __name__ == "__main__":
     unittest.main()
