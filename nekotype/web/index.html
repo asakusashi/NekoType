@@ -334,6 +334,8 @@
       </div>
 
       <div class="bottom-actions">
+        <span id="export-status-pill" class="pill pill-muted hidden"></span>
+        <button id="btn-reveal-last" class="btn btn-ghost btn-sm hidden" title="在访达或文件夹中打开上次导出的 TTF">查看已导出文件</button>
         <button id="btn-export-record" class="btn btn-secondary" title="保存当前所有拼字记录为 .nekotype.json，下次可导入重用" disabled>导出拼字记录</button>
         <button id="btn-export-ttf" class="btn btn-primary" title="执行原字体未改动自检并导出 .ttf" disabled>自检并导出 TTF</button>
       </div>
@@ -387,6 +389,7 @@
         <button class="btn btn-ghost btn-sm modal-close" data-close="modal-export-confirm">✕</button>
       </div>
       <div id="export-checklist" class="checklist-box"></div>
+      <div id="export-error-box" class="export-error-box hidden"></div>
       <div class="modal-footer">
         <button class="btn btn-secondary modal-close" data-close="modal-export-confirm">再改改</button>
         <button id="btn-do-export" class="btn btn-primary">确认导出 TTF</button>

@@ -709,3 +709,25 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .guide-tab.active { background: #fff; color: var(--accent); }
 .guide-pane { padding: 10px 14px; font-size: 12.5px; }
 .guide-pane ol { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; }
+
+.pill-dirty {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: #f59e0b;
+  font-weight: 600;
+}
+.export-error-box {
+  background: var(--error-bg);
+  color: var(--error);
+  border: 1px solid #fca5a5;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.checklist-warn {
+  color: var(--warn);
+  background: var(--warn-bg);
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-weight: 600;
+}

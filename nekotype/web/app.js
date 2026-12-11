@@ -196,12 +196,33 @@
     const b = st.basic;
     const stitches = st.recipe?.stitches || {};
     const count = Object.keys(stitches).length;
+    const hasUnsaved = Boolean(st.dirty && count > 0);
     badgeArea.innerHTML = `
       <span class="pill"><strong>${escapeHtml(b.family)}</strong> · ${escapeHtml(b.subfamily)}</span>
       <span class="pill pill-muted">${b.num_glyphs} 字形 · v${escapeHtml(b.font_revision)}</span>
       <span class="pill ${b.has_vmtx ? "pill-ok" : "pill-muted"}">${b.has_vmtx ? "含竖排度量" : "横排字体"}</span>
       <span class="pill pill-ok">已拼 ${count} 字</span>
+      ${hasUnsaved ? `<span class="pill pill-dirty">● 有 ${count} 字未导出</span>` : ""}
     `;
+
+    const expPill = $("export-status-pill");
+    const revealLastBtn = $("btn-reveal-last");
+    if (expPill) {
+      expPill.classList.remove("hidden", "pill-dirty", "pill-ok", "pill-muted");
+      if (hasUnsaved) {
+        expPill.textContent = `● 有 ${count} 字尚未导出 TTF`;
+        expPill.classList.add("pill-dirty");
+      } else if (st.last_exported_path) {
+        expPill.textContent = `✓ 已导出：${st.last_exported_path}`;
+        expPill.classList.add("pill-ok");
+      } else {
+        expPill.classList.add("hidden");
+      }
+    }
+    if (revealLastBtn) {
+      const canReveal = Boolean(st.last_exported_path && (state.isDesktop || window.pywebview?.api?.reveal_file));
+      revealLastBtn.classList.toggle("hidden", !canReveal);
+    }
 
     renderStitchedList();
     syncExportOptionsUI();
@@ -900,6 +921,13 @@
 
   // ===== 导出流程（确认清单 + 导出 + 安装清缓存指引） =====
   async function openExportChecklist() {
+    const triggerBtn = $("btn-export-ttf");
+    const origBtnText = triggerBtn.textContent;
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "正在自检…";
+    $("export-error-box").classList.add("hidden");
+    $("export-error-box").textContent = "";
+
     try {
       setStatus("正在运行导出前自检……");
       const preview = await postJson("/api/export", {
@@ -913,22 +941,38 @@
       });
       const v = preview.verify || {};
       const box = $("export-checklist");
+      const zeroWarn = preview.applied === 0
+        ? `<div class="checklist-warn">当前实际新增 0 字：请先确认你已在右侧点击过「确认拼字并跳下一字」，否则导出的字体不会包含新字。</div>`
+        : "";
       box.innerHTML = `
+        ${zeroWarn}
         <div class="check-row"><span>新增拼字数量</span><strong>${preview.applied} 字${preview.skipped?.length ? `（跳过原字体已有 ${preview.skipped.length} 字）` : ""}</strong></div>
         <div class="check-row"><span>原字体未被修改自检</span><strong style="color:var(--ok)">${v.ok ? "✓ 已通过（SFNT " + (v.summary?.sfnt_checksum || "") + "）" : "✗ 未通过"}</strong></div>
-        <div class="check-row"><span>输出文件名</span><code>${escapeHtml(preview.file_name)}</code></div>
+        <div class="check-row"><span>预计输出文件名</span><code>${escapeHtml(preview.file_name)}</code></div>
         <div class="check-row"><span>是否改名避缓存</span><strong>${preview.rename_enabled ? "是（" + escapeHtml(preview.export_names?.family || "") + "）" : "否（保留原字体名称）"}</strong></div>
         <div class="check-row"><span>版本号变化</span><strong>v${escapeHtml(preview.orig_revision)} → v${escapeHtml(preview.new_revision)}</strong></div>
       `;
+      $("btn-do-export").disabled = false;
+      $("btn-do-export").textContent = "确认导出 TTF";
       $("modal-export-confirm").classList.remove("hidden");
-      setStatus("导出前自检通过，请核对确认清单");
+      setStatus("导出前自检通过，请核对确认清单并选择保存位置");
     } catch (err) {
       setStatus(err.message, true);
+    } finally {
+      triggerBtn.disabled = !state.appState?.loaded;
+      triggerBtn.textContent = origBtnText;
     }
   }
 
   async function executeExport() {
-    $("modal-export-confirm").classList.add("hidden");
+    const btn = $("btn-do-export");
+    const errBox = $("export-error-box");
+    const origText = btn.textContent;
+    errBox.classList.add("hidden");
+    errBox.textContent = "";
+    btn.disabled = true;
+    btn.textContent = "正在保存，请稍候…";
+
     const opts = {
       rename_enabled: $("chk-rename").checked,
       bump_mode: $("sel-bump-mode").value,
@@ -936,51 +980,89 @@
       include_credit: $("chk-credit").checked,
     };
 
-    if (state.isDesktop && window.pywebview?.api?.save_ttf) {
-      const res = await window.pywebview.api.save_ttf(opts);
-      if (res.cancelled) {
-        setStatus("已取消导出");
+    try {
+      const hasNativeSave = Boolean(window.pywebview?.api?.save_ttf);
+      if (hasNativeSave) {
+        state.isDesktop = true;
+        btn.textContent = "请在弹出的保存框中选择目录…";
+        const res = await window.pywebview.api.save_ttf(opts);
+        if (res.cancelled) {
+          setStatus("你取消了保存文件，当前拼字仍处于未导出状态");
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(res.error || "导出写入文件失败");
+        }
+        $("modal-export-confirm").classList.add("hidden");
+        const latest = await api("/api/state");
+        state.appState = latest;
+        renderWorkspaceState();
+        showExportDoneModal(res, false);
+        setStatus(`✓ 已真实保存到磁盘：${res.ttf_path}`);
         return;
       }
-      if (!res.ok) {
-        setStatus(res.error || "导出失败", true);
-        return;
-      }
-      showExportDoneModal(res);
-      state.appState.dirty = false;
-      setStatus(`已导出：${res.ttf_path}`);
-      return;
-    }
 
-    // 浏览器模式：先拿元数据，再触发下载
-    const preview = await postJson("/api/export", { action: "preview", export: opts });
-    const qs = new URLSearchParams({
-      kind: "ttf",
-      rename: opts.rename_enabled ? "1" : "0",
-      bump: opts.bump_mode,
-      family: opts.custom_family_name,
-    });
-    const a = document.createElement("a");
-    a.href = `/api/export?${qs.toString()}`;
-    a.download = preview.file_name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    state.appState.dirty = false;
-    showExportDoneModal(preview);
-    setStatus(`已下载：${preview.file_name}`);
+      // 浏览器模式：fetch 校验响应并生成下载
+      const preview = await postJson("/api/export", { action: "preview", export: opts });
+      const qs = new URLSearchParams({
+        kind: "ttf",
+        rename: opts.rename_enabled ? "1" : "0",
+        bump: opts.bump_mode,
+        family: opts.custom_family_name,
+      });
+      const resp = await fetch(`/api/export?${qs.toString()}`);
+      if (!resp.ok) {
+        let msg = `导出下载失败 (${resp.status})`;
+        try {
+          const j = await resp.json();
+          if (j.error) msg = j.error;
+        } catch {}
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error("导出的字体数据为空，请重试");
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = preview.file_name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+
+      $("modal-export-confirm").classList.add("hidden");
+      const latest = await api("/api/state");
+      state.appState = latest;
+      renderWorkspaceState();
+      showExportDoneModal(preview, true);
+      setStatus(`✓ 已触发浏览器下载：${preview.file_name}（请到系统「下载」文件夹查看）`);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      errBox.textContent = `导出失败：${msg}`;
+      errBox.classList.remove("hidden");
+      setStatus(`导出失败：${msg}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
   }
 
-  function showExportDoneModal(info) {
+  function showExportDoneModal(info, isBrowserDownload = false) {
     state.lastExportedPath = info.ttf_path || "";
     const sum = $("export-done-summary");
+    const locLabel = info.ttf_path
+      ? `<code>${escapeHtml(info.ttf_path)}</code>`
+      : `<code>${escapeHtml(info.file_name || "")}</code> <span class="muted-small">（已下载至浏览器「下载 / Downloads」目录）</span>`;
     sum.innerHTML = `
-      <div class="check-row"><span>导出文件</span><code>${escapeHtml(info.ttf_path || info.file_name || "")}</code></div>
+      <div class="check-row"><span>保存位置</span><span>${locLabel}</span></div>
+      ${info.recipe_path ? `<div class="check-row"><span>同步拼字记录</span><code>${escapeHtml(info.recipe_path)}</code></div>` : ""}
       <div class="check-row"><span>文件大小</span><strong>${info.bytes ? (info.bytes.toLocaleString() + " bytes") : "-"}</strong></div>
       <div class="check-row"><span>SHA-256</span><code>${escapeHtml(info.sha256 || "-")}</code></div>
     `;
     const revealBtn = $("btn-reveal-exported");
-    revealBtn.classList.toggle("hidden", !state.lastExportedPath);
+    revealBtn.classList.toggle("hidden", !state.lastExportedPath || isBrowserDownload);
 
     // 默认按平台选中指引 Tab
     const isWin = navigator.userAgent.includes("Windows");
@@ -1336,6 +1418,12 @@
         window.pywebview.api.reveal_file(state.lastExportedPath);
       }
     });
+    $("btn-reveal-last").addEventListener("click", () => {
+      const p = state.appState?.last_exported_path || state.lastExportedPath;
+      if (p && window.pywebview?.api?.reveal_file) {
+        window.pywebview.api.reveal_file(p);
+      }
+    });
 
     document.querySelectorAll(".guide-tab").forEach((b) => {
       b.addEventListener("click", () => switchInstallTab(b.dataset.os));
@@ -1403,9 +1491,10 @@
 
     // 未导出修改离开提示
     window.addEventListener("beforeunload", (e) => {
-      if (state.appState?.dirty) {
+      const hasStitches = Object.keys(state.appState?.recipe?.stitches || {}).length > 0;
+      if (state.appState?.dirty && hasStitches) {
         e.preventDefault();
-        e.returnValue = "";
+        e.returnValue = "当前还有已拼字尚未导出为 TTF，确定离开吗？";
       }
     });
   }
@@ -1418,6 +1507,7 @@
     } else {
       window.addEventListener("pywebviewready", () => {
         state.isDesktop = true;
+        if (state.appState?.loaded) renderWorkspaceState();
       });
     }
     try {

@@ -196,6 +196,7 @@ def create_server(project: FontProject, host: str = "127.0.0.1", port: int = 0) 
                             )
                         }
                         self._send_bytes(data, "font/ttf", extra_headers=hdr)
+                        project.mark_exported(fname)
                 else:
                     self._send_error_json(f"未知接口：{path}", HTTPStatus.NOT_FOUND)
             except (ValueError, RuntimeError, FileNotFoundError) as exc:

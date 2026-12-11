@@ -92,6 +92,9 @@ class DesktopBridge:
             return {"ok": False, "error": str(exc)}
 
         init_dir = str(Path(self._project.orig_path).parent) if self._project.orig_path else str(Path.home() / "Desktop")
+        if not Path(init_dir).is_dir() or not os.access(init_dir, os.W_OK):
+            init_dir = str(Path.home() / "Desktop")
+
         res = self.window.create_file_dialog(
             _dialog_type(self._wv, "save"),
             directory=init_dir,
@@ -116,22 +119,41 @@ class DesktopBridge:
                     "error": "为保护原字体不被损坏，NekoType 禁止覆盖原文件，请换一个文件名保存。",
                 }
 
-        out_path.write_bytes(data)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(data)
+            if not out_path.is_file() or out_path.stat().st_size != len(data):
+                return {
+                    "ok": False,
+                    "cancelled": False,
+                    "error": f"文件写入校验失败（磁盘文件不存在或大小不一致）：{out_path}",
+                }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "cancelled": False,
+                "error": f"无法写入文件到「{out_path}」（{exc}）。建议换存到桌面或下载文件夹。",
+            }
 
         recipe_path_str = ""
         if self._project.recipe.get("export", {}).get("include_recipe_file", True):
-            rdata, _ = self._project.export_recipe_bytes()
-            rpath = out_path.with_suffix(".nekotype.json")
-            rpath.write_bytes(rdata)
-            recipe_path_str = str(rpath)
+            try:
+                rdata, _ = self._project.export_recipe_bytes()
+                rpath = out_path.with_suffix(".nekotype.json")
+                rpath.write_bytes(rdata)
+                recipe_path_str = str(rpath)
+            except OSError:
+                recipe_path_str = ""
+
+        self._project.mark_exported(str(out_path))
 
         return {
+            **stats,
             "ok": True,
             "cancelled": False,
             "ttf_path": str(out_path),
             "recipe_path": recipe_path_str,
             "file_name": out_path.name,
-            **stats,
         }
 
     def save_recipe(self) -> dict[str, Any]:
@@ -186,6 +208,12 @@ def launch_desktop(open_font: str | None = None, debug: bool = False) -> None:
 
     bridge = DesktopBridge(project, webview)
     title = f"{APP_NAME}（{APP_EN_NAME}）— {APP_CREDIT}"
+    zh_localization = {
+        "global.quit": "仍然退出",
+        "global.cancel": "返回保存",
+        "global.quitConfirmation": "当前还有尚未导出的拼字修改，确定要直接退出吗？",
+        "global.saveFile": "保存导出的 TTF 字体文件",
+    }
     window = webview.create_window(
         title=title,
         url=url,
@@ -195,8 +223,26 @@ def launch_desktop(open_font: str | None = None, debug: bool = False) -> None:
         min_size=(1060, 680),
         background_color="#f5f1e8",
         text_select=True,
+        confirm_close=False,
+        localization=zh_localization,
     )
     bridge.window = window
+
+    def on_closing() -> bool:
+        if project.has_unsaved_changes():
+            count = len(project.recipe.get("stitches", {}))
+            msg = f"当前还有 {count} 个已拼字尚未导出为 TTF 字体文件（仅确认拼字不会自动保存字体）。确定要直接退出吗？"
+            loc = getattr(window, "localization", None)
+            if isinstance(loc, dict):
+                loc["global.quitConfirmation"] = msg
+            elif isinstance(getattr(window, "localization_override", None), dict):
+                window.localization_override["global.quitConfirmation"] = msg
+            window.confirm_close = True
+        else:
+            window.confirm_close = False
+        return True
+
+    window.events.closing += on_closing
 
     try:
         webview.start(debug=debug or os.environ.get("NEKOTYPE_DEBUG") == "1")

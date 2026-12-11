@@ -106,15 +106,25 @@ class TestNekoTypeServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("姐", json.loads(payload)["recipe"]["stitches"])
 
-        # 8. 导出自检预览 + 下载 TTF + 下载记录
+        # 8. 导出自检预览（不清除 dirty）+ 下载 TTF（清除 dirty）+ 下载记录
         code, payload = self._req("POST", "/api/export", body={"action": "preview", "rename_enabled": True})
         self.assertEqual(code, 200)
         exp_prev = json.loads(payload)
         self.assertTrue(exp_prev["verify"]["ok"])
 
+        code, st_payload = self._req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(st_payload)["dirty"])
+
         code, ttf_bytes = self._req("GET", "/api/export?kind=ttf&rename=0")
         self.assertEqual(code, 200)
         self.assertTrue(ttf_bytes.startswith(b"\x00\x01\x00\x00"))
+
+        code, st_payload2 = self._req("GET", "/api/state")
+        self.assertEqual(code, 200)
+        st2 = json.loads(st_payload2)
+        self.assertFalse(st2["dirty"])
+        self.assertTrue(st2["last_exported_path"])
 
         code, rec_bytes = self._req("GET", "/api/export?kind=recipe")
         self.assertEqual(code, 200)

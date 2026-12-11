@@ -246,6 +246,8 @@ class FontProject:
         self._undo_stack: list[dict[str, Any]] = []
         self._redo_stack: list[dict[str, Any]] = []
         self._dirty_since_export: bool = False
+        self.last_exported_path: str = ""
+        self._export_cache: tuple[tuple[Any, ...], bytes, str, dict[str, Any]] | None = None
         self._revision: int = 0
 
     @property
@@ -285,6 +287,8 @@ class FontProject:
             self._undo_stack = []
             self._redo_stack = []
             self._dirty_since_export = False
+            self.last_exported_path = ""
+            self._export_cache = None
             self._revision += 1
             return self.get_state_summary()
 
@@ -313,8 +317,23 @@ class FontProject:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
 
+    def has_unsaved_changes(self) -> bool:
+        with self._lock:
+            return bool(
+                self.loaded
+                and self._dirty_since_export
+                and len(self.recipe.get("stitches", {})) > 0
+            )
+
+    def mark_exported(self, saved_path: str = "") -> None:
+        with self._lock:
+            self._dirty_since_export = False
+            if saved_path:
+                self.last_exported_path = saved_path
+
     def get_state_summary(self) -> dict[str, Any]:
         with self._lock:
+            stitch_count = len(self.recipe.get("stitches", {}))
             return {
                 "app": {
                     "name": APP_NAME,
@@ -332,6 +351,8 @@ class FontProject:
                 "can_undo": len(self._undo_stack) > 0,
                 "can_redo": len(self._redo_stack) > 0,
                 "dirty": self._dirty_since_export,
+                "unsaved_count": stitch_count if self._dirty_since_export else 0,
+                "last_exported_path": self.last_exported_path,
                 "revision": self._revision,
             }
 
@@ -463,6 +484,7 @@ class FontProject:
             self._push_undo()
             self.recipe.setdefault("stitches", {})[target_char] = normalize_stitch_spec(spec)
             self._dirty_since_export = True
+            self._export_cache = None
             self._revision += 1
             return self.get_state_summary()
 
@@ -483,6 +505,7 @@ class FontProject:
                     added += 1
             if added:
                 self._dirty_since_export = True
+                self._export_cache = None
                 self._revision += 1
             else:
                 self._undo_stack.pop()
@@ -494,7 +517,8 @@ class FontProject:
             if target_char in self.recipe.get("stitches", {}):
                 self._push_undo()
                 self.recipe["stitches"].pop(target_char, None)
-                self._dirty_since_export = True
+                self._dirty_since_export = bool(self.recipe["stitches"])
+                self._export_cache = None
                 self._revision += 1
             return self.get_state_summary()
 
@@ -505,7 +529,8 @@ class FontProject:
                 return self.get_state_summary()
             self._redo_stack.append(copy.deepcopy(self.recipe.get("stitches", {})))
             self.recipe["stitches"] = self._undo_stack.pop()
-            self._dirty_since_export = True
+            self._dirty_since_export = bool(self.recipe["stitches"])
+            self._export_cache = None
             self._revision += 1
             return self.get_state_summary()
 
@@ -516,7 +541,8 @@ class FontProject:
                 return self.get_state_summary()
             self._undo_stack.append(copy.deepcopy(self.recipe.get("stitches", {})))
             self.recipe["stitches"] = self._redo_stack.pop()
-            self._dirty_since_export = True
+            self._dirty_since_export = bool(self.recipe["stitches"])
+            self._export_cache = None
             self._revision += 1
             return self.get_state_summary()
 
@@ -550,6 +576,7 @@ class FontProject:
             self.conflicts = detect_replay_conflicts(self._orig_font, norm)
             self.recipe = norm
             self._dirty_since_export = bool(norm.get("stitches"))
+            self._export_cache = None
             self._revision += 1
             return {
                 **self.get_state_summary(),
@@ -568,12 +595,18 @@ class FontProject:
         打开原字体（不重算时间戳/包围盒）→ 写入新增拼字 → 可选改名 → 保存 → verify_untouched 自检。
         """
         assert self.orig_bytes is not None and self.basic_info is not None
-        t0 = time.perf_counter()
         exp_cfg = self.recipe.get("export", {})
         do_rename = bool(exp_cfg.get("rename_enabled", False) if rename_enabled is None else rename_enabled)
         b_mode = bump_mode if bump_mode in ("minor", "major") else exp_cfg.get("bump_mode", "minor")
         c_fam = exp_cfg.get("custom_family_name", "") if custom_family is None else custom_family
         credit_flag = bool(exp_cfg.get("include_credit", False) if include_credit is None else include_credit)
+
+        cache_key = (self._revision, do_rename, b_mode, c_fam, credit_flag)
+        if self._export_cache is not None and self._export_cache[0] == cache_key:
+            _, cached_bytes, cached_file, cached_stats = self._export_cache
+            return cached_bytes, cached_file, copy.deepcopy(cached_stats)
+
+        t0 = time.perf_counter()
 
         font = TTFont(io.BytesIO(self.orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
         stitch_stats = apply_stitches(font, self.recipe.get("stitches", {}))
@@ -624,6 +657,7 @@ class FontProject:
             "sha256": hashlib.sha256(out_bytes).hexdigest(),
             "verify": verify_res,
         }
+        self._export_cache = (cache_key, out_bytes, safe_file, copy.deepcopy(stats))
         return out_bytes, safe_file, stats
 
     def get_export_preview(
@@ -633,7 +667,7 @@ class FontProject:
         custom_family: str | None = None,
         include_credit: bool | None = None,
     ) -> dict[str, Any]:
-        """导出前确认清单（含真实自检结果，不落盘）。"""
+        """导出前确认清单（含真实自检结果，不落盘，不清除未保存标记）。"""
         with self._lock:
             self._require_loaded()
             _bytes, safe_file, stats = self._build_export_bytes(
@@ -654,16 +688,15 @@ class FontProject:
         custom_family: str | None = None,
         include_credit: bool | None = None,
     ) -> tuple[bytes, str, dict[str, Any]]:
+        """生成并自检导出字节流；未保存标记须在真实写盘或发送完毕后由调用方调用 mark_exported 清除。"""
         with self._lock:
             self._require_loaded()
-            out_bytes, safe_file, stats = self._build_export_bytes(
+            return self._build_export_bytes(
                 rename_enabled=rename_enabled,
                 bump_mode=bump_mode,
                 custom_family=custom_family,
                 include_credit=include_credit,
             )
-            self._dirty_since_export = False
-            return out_bytes, safe_file, stats
 
     def export_recipe_bytes(self) -> tuple[bytes, str]:
         with self._lock:

@@ -277,6 +277,44 @@ class TestNekoTypeCore(unittest.TestCase):
         self.assertFalse(prev_missing_ref["ref_glyph"]["exists"])
         self.assertTrue(prev_missing_ref["existing_svg"])
 
+    def test_export_cache_dirty_tracking_and_desktop_bridge(self) -> None:
+        import tempfile
+        import types
+        from nekotype.desktop import DesktopBridge
+
+        proj = FontProject()
+        proj.load_demo_font()
+        self.assertFalse(proj.has_unsaved_changes())
+
+        proj.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+        self.assertTrue(proj.has_unsaved_changes())
+
+        # 导出预览与内存构建不应提前清除 unsaved 状态
+        prev = proj.get_export_preview(rename_enabled=False)
+        self.assertTrue(prev["verify"]["ok"])
+        self.assertTrue(proj.has_unsaved_changes())
+
+        b1, _f1, _s1 = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertTrue(proj.has_unsaved_changes())
+        # 缓存命中应返回相同字节
+        b2, _f2, _s2 = proj.export_ttf_bytes(rename_enabled=False)
+        self.assertEqual(b1, b2)
+
+        # 用 mock pywebview 测试 DesktopBridge.save_ttf 落盘校验与 mark_exported
+        with tempfile.TemporaryDirectory() as tmp:
+            out_ttf = Path(tmp) / "exported_test.ttf"
+            fake_wv = types.SimpleNamespace(OPEN_DIALOG=10, SAVE_DIALOG=30)
+            bridge = DesktopBridge(proj, fake_wv)
+            bridge.window = types.SimpleNamespace(
+                create_file_dialog=lambda *_args, **_kw: str(out_ttf)
+            )
+            res = bridge.save_ttf({"rename_enabled": False})
+            self.assertTrue(res["ok"])
+            self.assertTrue(out_ttf.is_file())
+            self.assertEqual(out_ttf.stat().st_size, len(b1))
+            self.assertFalse(proj.has_unsaved_changes())
+            self.assertEqual(proj.get_state_summary()["last_exported_path"], str(out_ttf))
+
 
 if __name__ == "__main__":
     unittest.main()
