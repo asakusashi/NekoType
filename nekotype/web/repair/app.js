@@ -577,11 +577,15 @@
       renderSvgPane($("rep-svg-after"), data.after, "修整后");
     } catch (err) {
       setStatus(err.message, true);
+      const errHtml = `<div class="muted-empty">预览加载失败：${escapeHtml(err.message)}</div>`;
+      $("rep-svg-before").innerHTML = errHtml;
+      $("rep-svg-after").innerHTML = errHtml;
     }
   }
 
   function renderSvgPane(container, layout, label) {
     if (!layout || !layout.items) {
+      container.classList.remove("is-horiz");
       container.innerHTML = '<div class="muted-empty">暂无预览</div>';
       return;
     }
@@ -590,43 +594,61 @@
     const pad = 40;
 
     if (layout.direction === "horizontal") {
+      container.classList.add("is-horiz");
       const vbX = -pad;
       const vbY = -(vertOrigin + pad);
       const vbW = Math.max(upem, layout.width) + pad * 2;
       const vbH = upem + pad * 2;
+      const cellPx = 42;
+      const scale = cellPx / upem;
+      const svgW = Math.max(64, Math.round(vbW * scale));
+      const svgH = Math.max(54, Math.round(vbH * scale));
       const parts = layout.items.map((it) => {
         const hi = it.is_new || (it.features && it.features.length > 0);
         const stroke = hi ? "#2e7d32" : "#dfd5c3";
         const fill = hi ? "#144d19" : "#1f1c18";
+        const fallback = (!it.d && it.char && it.char.trim())
+          ? `<text x="${it.ox + it.box_w * 0.5}" y="${-vertOrigin + upem * 0.62}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>`
+          : "";
         return `
           <rect x="${it.ox}" y="${-vertOrigin}" width="${it.box_w}" height="${upem}" fill="none" stroke="${stroke}" stroke-dasharray="${hi ? "none" : "18 14"}" stroke-width="${hi ? 12 : 6}" />
+          ${fallback}
           <g transform="translate(${it.ox}, 0) scale(1, -1)">
             <path d="${escapeHtml(it.d || "")}" fill="${fill}" />
           </g>
         `;
       }).join("");
-      container.innerHTML = `<svg viewBox="${vbX} ${vbY} ${vbW} ${vbH}" xmlns="http://www.w3.org/2000/svg">${parts}</svg>`;
+      container.innerHTML = `<svg width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px;flex:0 0 auto;" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">${parts}</svg>`;
       return;
     }
 
     // 竖排模式
+    container.classList.remove("is-horiz");
     const vbX = -pad;
     const vbY = -pad;
     const vbW = Math.max(upem, layout.width) + pad * 2;
     const vbH = Math.max(upem, layout.height) + pad * 2;
+    const cellPx = 46;
+    const scale = cellPx / upem;
+    const svgW = Math.max(56, Math.round(vbW * scale));
+    const svgH = Math.max(64, Math.round(vbH * scale));
     const parts = layout.items.map((it) => {
       const hi = it.is_new || (it.features && it.features.length > 0);
       const stroke = hi ? "#2e7d32" : "#dfd5c3";
       const fill = hi ? "#144d19" : "#1f1c18";
       const originY = it.oy + vertOrigin - (it.yp || 0);
+      const fallback = (!it.d && it.char && it.char.trim())
+        ? `<text x="${it.box_w * 0.5}" y="${it.oy + it.adv * 0.66}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>`
+        : "";
       return `
         <rect x="0" y="${it.oy}" width="${it.box_w}" height="${it.adv}" fill="none" stroke="${stroke}" stroke-dasharray="${hi ? "none" : "18 14"}" stroke-width="${hi ? 12 : 6}" />
+        ${fallback}
         <g transform="translate(${it.ox}, ${originY}) scale(1, -1)">
           <path d="${escapeHtml(it.d || "")}" fill="${fill}" />
         </g>
       `;
     }).join("");
-    container.innerHTML = `<svg viewBox="${vbX} ${vbY} ${vbW} ${vbH}" xmlns="http://www.w3.org/2000/svg">${parts}</svg>`;
+    container.innerHTML = `<svg width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px;flex:0 0 auto;" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">${parts}</svg>`;
   }
 
   function renderBottomReport() {
@@ -837,6 +859,9 @@
       chk.addEventListener("change", () => {
         const tag = chk.dataset.feat;
         state.previewFeatures[tag] = chk.checked;
+        if (tag === "salt") {
+          state.previewFeatures.ss01 = chk.checked;
+        }
         refreshPreview();
       });
     });

@@ -421,6 +421,35 @@ class TestRepairStudio(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_quit_confirm_message_checks_opened_and_unsaved(self) -> None:
+        """彻底退出前：未打开字体无提示；仅打开字体有提示；有未导出修改明确提示未导出项。"""
+        from nekotype.shell.desktop import build_quit_confirm_message
+
+        stitch = StitchProject()
+        repair = RepairProject()
+        self.assertIsNone(build_quit_confirm_message(stitch, repair))
+
+        # 仅在修字台打开字体（全项默认关闭，无修改）也应在彻底退出前提示已打开字体
+        repair.load_demo_font()
+        msg_open = build_quit_confirm_message(stitch, repair)
+        self.assertIsNotNone(msg_open)
+        self.assertIn("尚未保存或导出", msg_open or "")
+
+        # 修字台启用项之后，提示未导出修复项
+        repair.set_item("vm.tsb", {"enabled": True})
+        msg_rep = build_quit_confirm_message(stitch, repair)
+        self.assertIsNotNone(msg_rep)
+        self.assertIn("修字台", msg_rep or "")
+        self.assertIn("尚未导出", msg_rep or "")
+
+        # 拼字台确认拼字之后，同时汇总双台未导出信息
+        stitch.load_demo_font()
+        stitch.confirm_stitch("姐", {"op": "⿰", "donor_a": "妈", "donor_b": "且", "whole_b": True})
+        msg_both = build_quit_confirm_message(stitch, repair)
+        self.assertIsNotNone(msg_both)
+        self.assertIn("拼字台", msg_both or "")
+        self.assertIn("修字台", msg_both or "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -263,6 +263,8 @@
   background: #fffdf9;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  min-height: 260px;
   overflow: hidden;
 }
 
@@ -280,17 +282,21 @@
 .rep-svg-canvas {
   flex: 1 1 auto;
   min-height: 280px;
-  padding: 12px;
+  padding: 14px 12px;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   overflow: auto;
 }
 
+.rep-svg-canvas.is-horiz {
+  align-items: center;
+  justify-content: flex-start;
+}
+
 .rep-svg-canvas svg {
-  max-width: 100%;
-  max-height: 440px;
   display: block;
+  flex: 0 0 auto;
 }
 
 /* 右栏详情与参数 */

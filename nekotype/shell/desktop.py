@@ -21,6 +21,100 @@ from nekotype.shell.server import create_server
 from nekotype.stitch.project import StitchProject
 
 
+__all__ = ["DesktopBridge", "build_quit_confirm_message", "launch_desktop"]
+
+
+def build_quit_confirm_message(stitch_proj: StitchProject, repair_proj: RepairProject) -> str | None:
+    """检查双台未保存/已打开字体状态，返回彻底退出前提示文案；均干净时返回 None。"""
+    unsaved_parts: list[str] = []
+    if stitch_proj.has_unsaved_changes():
+        cnt = len(stitch_proj.recipe.get("stitches", {}))
+        unsaved_parts.append(f"拼字台有 {cnt} 个已拼字尚未导出")
+    if repair_proj.has_unsaved_changes():
+        unsaved_parts.append("修字台有已启用的修复项尚未导出")
+    if unsaved_parts:
+        return f"{'，且'.join(unsaved_parts)}。确定要彻底退出野猫字台吗？"
+
+    opened_fonts: list[str] = []
+    if stitch_proj.orig_bytes is not None:
+        name = (stitch_proj.basic_info or {}).get("file_name") or (
+            Path(stitch_proj.orig_path).name if stitch_proj.orig_path else "当前字体"
+        )
+        opened_fonts.append(f"拼字台「{name}」")
+    if repair_proj.orig_bytes is not None:
+        name = repair_proj.file_name or (
+            Path(repair_proj.orig_path).name if repair_proj.orig_path else "当前字体"
+        )
+        opened_fonts.append(f"修字台「{name}」")
+    if opened_fonts:
+        return f"当前已打开{'、'.join(opened_fonts)}，尚未保存或导出，退出后工作区将清空。确定要彻底退出野猫字台吗？"
+
+    return None
+
+
+def _install_macos_app_hooks(
+    window: Any,
+    stitch_proj: StitchProject,
+    repair_proj: RepairProject,
+    quit_state: dict[str, bool],
+) -> None:
+    """安装 macOS 原生窗口/应用生命周期钩子：
+    - Cmd+W / 红叉仅隐藏窗口，点击 Dock 图标重新显示
+    - Cmd+Q 与菜单栏退出走标准 terminate 流程并在彻底关闭前提示已打开字体/未保存修改
+    """
+    import AppKit
+    import objc
+    import webview.platforms.cocoa as cocoa
+
+    def _restore_window() -> None:
+        try:
+            window.show()
+            inst = cocoa.BrowserView.instances.get(window.uid)
+            if inst is not None and inst.window is not None:
+                inst.window.makeKeyAndOrderFront_(None)
+            cocoa.BrowserView.app.activateIgnoringOtherApps_(True)
+        except Exception:
+            pass
+
+    orig_key_down = cocoa.BrowserView.WebKitHost.keyDown_
+
+    def _patched_key_down(self_wk: Any, event: Any) -> None:
+        try:
+            flags = event.modifierFlags()
+            cmd_mask = getattr(AppKit, "NSEventModifierFlagCommand", getattr(AppKit, "NSCommandKeyMask", 1 << 20))
+            if (flags & cmd_mask) and event.characters() == "q":
+                cocoa.BrowserView.app.terminate_(None)
+                return
+        except Exception:
+            pass
+        orig_key_down(self_wk, event)
+
+    cocoa.BrowserView.WebKitHost.keyDown_ = _patched_key_down
+
+    def _app_should_terminate(self_app: Any, app: Any) -> int:
+        msg = build_quit_confirm_message(stitch_proj, repair_proj)
+        if msg:
+            _restore_window()
+            confirmed = cocoa.BrowserView.display_confirmation_dialog("仍然退出", "返回保存", msg)
+            if not confirmed:
+                return int(getattr(AppKit, "NSTerminateCancel", 0))
+        quit_state["quitting"] = True
+        return int(getattr(AppKit, "NSTerminateNow", 1))
+
+    cocoa.BrowserView.AppDelegate.applicationShouldTerminate_ = _app_should_terminate
+
+    def _app_should_reopen(self_app: Any, app: Any, has_visible: bool) -> bool:
+        if not has_visible:
+            _restore_window()
+        return True
+
+    cocoa.BrowserView.AppDelegate.applicationShouldHandleReopen_hasVisibleWindows_ = objc.selector(
+        _app_should_reopen,
+        selector=b"applicationShouldHandleReopen:hasVisibleWindows:",
+        signature=b"Z@:@Z",
+    )
+
+
 def _dialog_type(webview_mod: Any, kind: str) -> Any:
     fd = getattr(webview_mod, "FileDialog", None)
     if fd is not None:
@@ -345,16 +439,23 @@ def launch_desktop(open_font: str | None = None, debug: bool = False) -> None:
     )
     bridge.window = window
 
-    def on_closing() -> bool:
-        parts: list[str] = []
-        if stitch_proj.has_unsaved_changes():
-            cnt = len(stitch_proj.recipe.get("stitches", {}))
-            parts.append(f"拼字台有 {cnt} 个已拼字尚未导出")
-        if repair_proj.has_unsaved_changes():
-            parts.append("修字台有已启用的修复项尚未导出")
+    is_macos = platform.system() == "Darwin"
+    quit_state = {"quitting": False}
 
-        if parts:
-            msg = f"{'，且'.join(parts)}。确定要直接退出吗？"
+    if is_macos:
+        _install_macos_app_hooks(window, stitch_proj, repair_proj, quit_state)
+
+    def on_closing() -> bool:
+        if is_macos and not quit_state["quitting"]:
+            # macOS 下 Command+W 或关闭按钮仅隐藏窗口，保持后台与工作区不退出
+            try:
+                window.hide()
+            except Exception:
+                pass
+            return False
+
+        msg = build_quit_confirm_message(stitch_proj, repair_proj)
+        if msg:
             loc = getattr(window, "localization", None)
             if isinstance(loc, dict):
                 loc["global.quitConfirmation"] = msg
