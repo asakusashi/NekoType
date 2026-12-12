@@ -10,12 +10,42 @@
 
 from __future__ import annotations
 
+import struct
 from typing import Any
 
 from fontTools.ttLib import TTFont, newTable
 
 from nekotype.repair.base import Finding, Footprint, RepairContext, RepairItem
 from nekotype.shared.glyph_ops import get_glyph_bounds
+from nekotype.shared.sfnt_check import _parse_loca_offsets
+
+
+def _fast_scan_glyf_headers(font: TTFont) -> dict[str, tuple[bool, float | None]]:
+    """
+    O(1) 零解码开销批量提取 TrueType 每个字形的 (是否有墨迹, yMax)：
+    TrueType glyf 头固定前 10 字节为 >hhhhh (numberOfContours, xMin, yMin, xMax, yMax)。
+    """
+    order = font.getGlyphOrder()
+    if "glyf" in font and "loca" in font:
+        glyf_bytes = font.getTableData("glyf")
+        loca_bytes = font.getTableData("loca")
+        offsets = _parse_loca_offsets(loca_bytes, int(font["head"].indexToLocFormat), len(order))
+        if offsets is not None and len(offsets) >= len(order) + 1:
+            res: dict[str, tuple[bool, float | None]] = {}
+            for gid, gn in enumerate(order):
+                s, e = offsets[gid], offsets[gid + 1]
+                if e - s < 10:
+                    res[gn] = (False, None)
+                else:
+                    n_cont, _xmin, _ymin, _xmax, ymax = struct.unpack_from(">hhhhh", glyf_bytes, s)
+                    res[gn] = (n_cont != 0, float(ymax) if n_cont != 0 else None)
+            return res
+
+    res = {}
+    for gn in order:
+        b = get_glyph_bounds(font, gn)
+        res[gn] = (b is not None, float(b[3]) if b is not None else None)
+    return res
 
 
 def _glyph_ymax(font: TTFont, gn: str) -> float | None:
@@ -46,6 +76,7 @@ class VmCreateItem(RepairItem):
     what = "缺少 vhea / vmtx 时新建基础竖排度量表"
     why = "没有 vhea / vmtx 的字体在竖排排版软件中无法正确获取竖排步进与顶距"
     risk = "低"
+    sample_text = "竖排测试「你好！」"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -112,6 +143,7 @@ class VmVheaSignItem(RepairItem):
     what = "当 vhea 的 ascent 为非正数或 descent 为非负数时修正为规范正负号"
     why = "部分软件导出的 vhea 正负号写反，会导致竖排基线整体偏移半格"
     risk = "低"
+    sample_text = "竖排基线「测试。」"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -161,6 +193,7 @@ class VmTsbItem(RepairItem):
     what = "按选定基准线计算竖排顶距 tsb，使竖排时字形按同一水平参考线对齐"
     why = "原字体若有 tsb=0 或上下边距不统一，竖排会出现字形上下跳动、偏高或重叠"
     risk = "中"
+    sample_text = "竖排一二三「大小高低！」"
     defaults = {
         "standard": {"enabled": False, "scope": "abnormal", "baseline_mode": "hhea_mid"},
         "handwriting": {"enabled": False, "scope": "abnormal", "baseline_mode": "ink_center"},
@@ -170,10 +203,12 @@ class VmTsbItem(RepairItem):
         if "vmtx" not in font:
             return Finding(False, False, 0, "暂无 vmtx 表（需先补建竖排度量表）")
         vm = font["vmtx"].metrics
+        headers = _fast_scan_glyf_headers(font)
         zero_cnt = 0
         total_ink = 0
         for gn in font.getGlyphOrder():
-            if _has_ink(font, gn):
+            has_ink, _ = headers.get(gn, (False, None))
+            if has_ink:
                 total_ink += 1
                 if vm.get(gn, (0, 0))[1] == 0:
                     zero_cnt += 1
@@ -185,6 +220,14 @@ class VmTsbItem(RepairItem):
             summary=f"含墨迹字形 {total_ink} 个，其中 {zero_cnt} 个 tsb 为 0",
         )
 
+    def _get_headers(self, font: TTFont, ctx: RepairContext) -> dict[str, tuple[bool, float | None]]:
+        cached = ctx.font_cache.get("glyf_headers")
+        if cached is not None:
+            return cached
+        headers = _fast_scan_glyf_headers(font)
+        ctx.font_cache["glyf_headers"] = headers
+        return headers
+
     def _target_glyphs(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> set[str]:
         if "vmtx" not in font:
             return set()
@@ -192,17 +235,18 @@ class VmTsbItem(RepairItem):
         upem = float(font["head"].unitsPerEm)
         tol = ctx.tolerance_1000 * (upem / 1000.0)
         vm = font["vmtx"].metrics
+        headers = self._get_headers(font, ctx)
         out: set[str] = set()
         for gn in font.getGlyphOrder():
-            if not _has_ink(font, gn):
+            has_ink, ym = headers.get(gn, (False, None))
+            if not has_ink:
                 continue
             if scope == "all":
                 out.add(gn)
             else:
-                old_tsb = vm.get(gn, (int(upem), 0))[1]
-                ym = _glyph_ymax(font, gn)
                 if ym is None:
                     continue
+                old_tsb = vm.get(gn, (int(upem), 0))[1]
                 new_tsb = int(round(ctx.vert_origin_y - ym))
                 if old_tsb == 0 or abs(new_tsb - old_tsb) > tol:
                     out.add(gn)
@@ -219,12 +263,13 @@ class VmTsbItem(RepairItem):
             return
         upem = int(font["head"].unitsPerEm)
         vm = font["vmtx"].metrics
+        headers = self._get_headers(font, ctx)
         targets = self._target_glyphs(font, cfg, ctx)
         changed = 0
         for gn in targets:
             old_adv, old_tsb = vm.get(gn, (upem, 0))
             adv = old_adv if old_adv > 0 else upem
-            ym = _glyph_ymax(font, gn)
+            _has_ink, ym = headers.get(gn, (False, None))
             if ym is not None:
                 new_tsb = int(round(ctx.vert_origin_y - ym))
                 if new_tsb != old_tsb:
@@ -247,6 +292,7 @@ class VmBlankAdvItem(RepairItem):
     what = "修复 .notdef、全角空格、半角空格竖排步进为 0 的塌缩问题"
     why = "空白字符竖排步进为 0 时会导致竖排文本整段文字挤在一起重叠"
     risk = "低"
+    sample_text = "前　中 后"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -311,6 +357,7 @@ class VmLinegapItem(RepairItem):
     what = "将 hhea.lineGap 与 OS/2.sTypoLineGap 设为 0"
     why = "部分字体自带很大 lineGap，会让 Photoshop 自动行距偏松；注意会改变横排默认行距"
     risk = "中"
+    sample_text = "第一行，测试默认行距。"
     defaults = {
         "standard": {"enabled": False, "target": 0},
         "handwriting": {"enabled": False, "target": 0},
@@ -360,6 +407,8 @@ class VmRecalcItem(RepairItem):
     what = "根据更新后的 vmtx 重算 vhea 的最大步进与最小边距统计字段"
     why = "修改 vmtx 后同步 vhea 统计信息，只在开启任意竖排度量项时才需要运行"
     risk = "低"
+    stage = "post_ot"
+    sample_text = "「你好，世界。」"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},

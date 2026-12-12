@@ -76,20 +76,22 @@ class RepairContext:
     ruler: dict[str, Any]
     tolerance_1000: int
     # GSUB 6 个有序阶段（严格按设计稿第六节顺序编译）
-    vert_map: dict[str, str] = field(default_factory=dict)           # 1. vert/vrt2
-    wave_liga_map: dict[tuple[str, ...], str] = field(default_factory=dict)  # 2. 波浪连字 liga+dlig
-    fallback_vert_map: dict[str, str] = field(default_factory=dict)  # 3. 兜底 vert（uni3030 -> .vert 等）
-    slant_map: dict[str, str] = field(default_factory=dict)          # 4. salt + ss01 + aalt
-    dlig_map: dict[tuple[str, ...], str] = field(default_factory=dict)       # 5. ！？与斜叹号连字 dlig
+    vert_map: dict[str, str] = field(default_factory=dict)                  # 1. vert/vrt2
+    wave_liga_map: dict[tuple[str, ...], str] = field(default_factory=dict) # 2. 波浪连字 liga+dlig
+    fallback_vert_map: dict[str, str] = field(default_factory=dict)         # 3. 兜底 vert
+    slant_map: dict[str, str] = field(default_factory=dict)                 # 4. salt + ss01 + aalt
+    dlig_map: dict[tuple[str, ...], str] = field(default_factory=dict)      # 5. ！？与斜叹号/长线 dlig
     # GPOS 3 个增量映射
     vpal_map: dict[str, tuple[int, int]] = field(default_factory=dict)
     vhal_map: dict[str, tuple[int, int]] = field(default_factory=dict)
     vkrn_pairs: dict[tuple[str, str], int] = field(default_factory=dict)
-    # 供后续项（如斜叹号连字、竖排长波浪）消费的中间结果
+    # 供后续项消费的中间结果及性能/语义缓存（P8 & B2）
     slant_exclaim_glyph: str | None = None
     slant_exclaim_path: pathops.Path | None = None
     added_glyphs: list[str] = field(default_factory=list)
+    added_glyph_meta: list[dict[str, str]] = field(default_factory=list)
     item_notes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    font_cache: dict[str, Any] = field(default_factory=dict)
 
 
 class RepairItem:
@@ -100,6 +102,8 @@ class RepairItem:
     what: str = ""
     why: str = ""
     risk: str = "低"
+    stage: str = "glyph"       # O5: "glyph"（字形/OT 映射收集）或 "post_ot"（OpenType 写入后收尾）
+    sample_text: str = ""      # U7: 最能体现本项效果的预览示例句
     modifies_original_outlines: bool = False
     requires: tuple[str, ...] = ()
     defaults: dict[str, dict[str, Any]] = {

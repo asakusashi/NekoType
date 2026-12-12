@@ -367,10 +367,28 @@
             <button id="rep-btn-open-font" class="btn btn-secondary">打开字体</button>
             <button id="rep-btn-sys-fonts" class="btn btn-secondary">本机字体</button>
             <button id="rep-btn-import-recipe" class="btn btn-secondary" disabled>导入配方</button>
+            <button id="rep-btn-undo" class="btn btn-secondary" title="撤销修字操作 (⌘Z)" disabled>撤销</button>
+            <button id="rep-btn-redo" class="btn btn-secondary" title="重做修字操作 (⌘⇧Z)" disabled>重做</button>
           </div>
           <input id="rep-file-font" type="file" accept=".ttf,.otf" hidden />
           <input id="rep-file-recipe" type="file" accept=".json,.nekorepair.json" hidden />
         </header>
+
+        <div id="rep-autosave-banner" class="banner banner-info hidden">
+          <span id="rep-autosave-text"></span>
+          <div class="banner-actions">
+            <button id="rep-btn-restore-autosave" class="btn btn-primary btn-sm">恢复修字配置</button>
+            <button id="rep-btn-dismiss-autosave" class="btn btn-ghost btn-sm">忽略</button>
+          </div>
+        </div>
+
+        <div id="rep-cascade-banner" class="banner banner-warn hidden">
+          <span id="rep-cascade-text"></span>
+          <div class="banner-actions">
+            <button id="rep-btn-cascade-undo" class="btn btn-secondary btn-sm">撤销关闭</button>
+            <button id="rep-btn-cascade-close" class="btn btn-ghost btn-sm">知道了</button>
+          </div>
+        </div>
 
         <main id="rep-empty-view" class="rep-empty-view">
           <div class="empty-card">
@@ -426,6 +444,11 @@
                     <button id="rep-prof-handwriting" class="seg-btn">手写字体</button>
                   </div>
                 </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <label class="muted-small" for="rep-tolerance-input" title="判断位置偏离是否需要修复的容差（以 1000 UPEM 为基准，回车提交）">全局偏离容差 (u)：</label>
+                  <input id="rep-tolerance-input" class="num-input" type="number" min="0" max="300" step="5" value="20" style="width:74px;" />
+                </div>
+                <div id="rep-style-changed-msg" class="rep-style-changed hidden"></div>
                 <div class="rep-rec-actions">
                   <button id="rep-btn-apply-rec" class="btn btn-primary btn-sm">采用推荐设置</button>
                   <button id="rep-btn-reset-all" class="btn btn-ghost btn-sm">全部恢复关闭</button>
@@ -440,10 +463,19 @@
           <section class="rep-col">
             <div class="rep-card" style="display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0;">
               <div class="rep-card-head" style="margin-bottom:0;">
-                <h3>实时排版对比预览（修前 vs 修后）</h3>
-                <div class="seg-group">
-                  <button id="rep-dir-vert" class="seg-btn active">竖排对比</button>
-                  <button id="rep-dir-horiz" class="seg-btn">横排对比</button>
+                <div>
+                  <h3>简易排版对比预览（修前 vs 修后）</h3>
+                  <span class="muted-small">导出前仍由硬核验逐表校对 · 选中左侧项自动切例句并高亮影响字</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <label class="toggle-chip" title="仅应用当前选中的这一项及其必要依赖来做对比预览">
+                    <input id="rep-chk-solo" type="checkbox" />
+                    <span>只看这一项</span>
+                  </label>
+                  <div class="seg-group">
+                    <button id="rep-dir-vert" class="seg-btn active">竖排对比</button>
+                    <button id="rep-dir-horiz" class="seg-btn">横排对比</button>
+                  </div>
                 </div>
               </div>
 
@@ -476,7 +508,7 @@
                 <div class="rep-compare-pane">
                   <div class="rep-compare-head">
                     <span>修整后效果</span>
-                    <span class="muted-small" style="color:#216b3b;">绿框=新增/触发特性</span>
+                    <span class="muted-small"><span style="color:#d97706;">橙框=当前项影响</span> · <span style="color:#216b3b;">绿框=新增/特性</span></span>
                   </div>
                   <div id="rep-svg-after" class="rep-svg-canvas"></div>
                 </div>
@@ -510,7 +542,7 @@
 
         <div class="statusbar">
           <span id="rep-status-msg">修字台就绪 · 拖入或打开 .ttf / .otf 字体开始体检</span>
-          <span class="status-right">所有项默认关闭 · 导出前强制运行改动范围核验</span>
+          <span class="status-right">快捷键：<code>↑↓</code> 切换项 · <code>空格</code> 开关 · <code>⌘Z</code> 撤销 · <code>⌘E</code> 导出</span>
         </div>
       </div>
     </div>
@@ -596,23 +628,24 @@
       </div>
 
       <div class="modal-footer">
+        <button id="btn-open-in-stitch" class="btn btn-accent-outline hidden">在拼字台中打开此文件</button>
         <button id="btn-reveal-exported" class="btn btn-secondary hidden">在访达 / 文件夹中显示</button>
         <button class="btn btn-primary modal-close" data-close="modal-export-done">完成</button>
       </div>
     </div>
   </div>
 
-  <!-- 修字台：依赖提示弹窗 -->
-  <div id="rep-modal-deps" class="modal hidden">
-    <div class="modal-card modal-card-sm">
+  <!-- 修字台：采用推荐设置确认清单弹窗 -->
+  <div id="rep-modal-recommend" class="modal hidden">
+    <div class="modal-card modal-card-lg">
       <div class="modal-head">
-        <h3>需要同时开启依赖项</h3>
-        <button class="btn btn-ghost btn-sm modal-close" data-close="rep-modal-deps">✕</button>
+        <h3>确认要采用的推荐修复项</h3>
+        <button class="btn btn-ghost btn-sm modal-close" data-close="rep-modal-recommend">✕</button>
       </div>
-      <div id="rep-deps-msg" style="font-size:13px;line-height:1.5;margin-bottom:14px;"></div>
+      <div id="rep-rec-modal-body" class="rep-rec-list"></div>
       <div class="modal-footer">
-        <button id="rep-btn-deps-cancel" class="btn btn-secondary">暂不开启</button>
-        <button id="rep-btn-deps-confirm" class="btn btn-primary">一起开启</button>
+        <button class="btn btn-secondary modal-close" data-close="rep-modal-recommend">取消</button>
+        <button id="rep-btn-rec-confirm" class="btn btn-primary">应用已勾选项</button>
       </div>
     </div>
   </div>
@@ -653,6 +686,7 @@
 
       tabStitch.addEventListener("click", () => switchTab("stitch"));
       tabRepair.addEventListener("click", () => switchTab("repair"));
+      window.NekoShellSwitchTab = switchTab;
 
       window.addEventListener("nekotype:tab-dirty", (e) => {
         const d = e.detail || {};

@@ -1,27 +1,29 @@
 """
 修字台独立状态容器与构建管线（RepairProject）
-严格遵循《修字台设计意见稿》：
-- 与 StitchProject 完全隔离（独立状态、独立 API、独立 *.nekorepair.json 配方）
-- 打开字体时所有修改项默认关闭；零启用时导出与原字体逐字节完全一致
-- 风格切换只更新未手动改过的推荐参数，绝不重置用户开关
-- 依赖检查（如 lg.slant_lig 依赖 lg.slant 与 lg.exclaim）
-- 轻量级 FontTools 本地 SVG 排版预览（运行时不依赖 uharfbuzz）
+已完成全面优化与修正：
+- P2 + P3：快速档（即时返回构建与预览）+ 后台带版本号 CAS 完整核验线程（导出时强制同步完成）
+- P4 + P6 + P7 + P8：只读 orig_font 缓存、sha256 体检结果缓存、预览字体/OT 映射按版本号缓存、yMax 头信息缓存
+- O5 + O6：按 RepairItem.stage 自动分阶段；支持 restore_undeclared_tables 开关供测试检测越界
+- U3 + U4 + U6 + U10 + U11：关联关闭返回提示、50 步撤销/重做栈、高亮+只看一项预览、风格参数改动反馈、推荐清单先确认后应用
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
+from fontTools.ttLib.tables.DefaultTable import DefaultTable
 
 from nekotype import APP_EN_NAME, APP_VERSION
-from nekotype.repair.base import RepairContext
+from nekotype.repair.base import RepairContext, RepairItem
 from nekotype.repair.items import (
     ALL_EXCLAIM_COMBOS,
     ALL_REPAIR_ITEMS,
@@ -34,8 +36,8 @@ from nekotype.repair.ot_merge import (
     read_ligature_map,
     read_single_subst_map,
 )
-from nekotype.repair.report import build_repair_report
-from nekotype.repair.ruler import SLOT_LABELS, load_default_ruler
+from nekotype.repair.report import build_fast_repair_report, build_repair_report
+from nekotype.repair.ruler import SLOT_LABELS, SMALL_KANA, load_default_ruler
 from nekotype.repair.style_detect import compute_vert_origin_y, detect_font_style
 from nekotype.repair.verify import verify_repair_footprint
 from nekotype.shared.glyph_ops import glyph_to_svg_d
@@ -49,7 +51,6 @@ DEFAULT_PREVIEW_PRESETS: list[dict[str, str]] = [
     {"id": "kana", "label": "小假名与引号", "text": "「ちょっと待って！」“真的吗？”"},
 ]
 
-# 默认开启“推荐设置”时的安全低/中风险推荐条目（绝不自动启用改动原字形的高风险条目）
 SAFE_RECOMMENDED_IDS: tuple[str, ...] = (
     "vm.create",
     "vm.vhea_sign",
@@ -65,9 +66,12 @@ SAFE_RECOMMENDED_IDS: tuple[str, ...] = (
     "lg.wave",
 )
 
+# 按字体 sha256 缓存体检与风格识别结果（P7，同一字体反复打开秒进）
+_FONT_AUDIT_CACHE: OrderedDict[str, tuple[dict[str, Any], dict[str, dict[str, Any]]]] = OrderedDict()
+_AUDIT_CACHE_LIMIT = 16
+
 
 def _read_gpos_single_adjustments(font: TTFont, feature_tag: str) -> dict[str, tuple[int, int]]:
-    """从 GPOS SinglePos 读取 yPlacement / yAdvance（供纯 Python 预览使用）。"""
     out: dict[str, tuple[int, int]] = {}
     if "GPOS" not in font:
         return out
@@ -104,7 +108,6 @@ def _read_gpos_single_adjustments(font: TTFont, feature_tag: str) -> dict[str, t
 
 
 def _read_gpos_vkrn_pairs(font: TTFont) -> dict[tuple[str, str], int]:
-    """从 GPOS PairPos 读取 vkrn YAdvance 调整值（供纯 Python 预览使用）。"""
     out: dict[tuple[str, str], int] = {}
     if "GPOS" not in font:
         return out
@@ -132,40 +135,97 @@ def _read_gpos_vkrn_pairs(font: TTFont) -> dict[tuple[str, str], int]:
     return out
 
 
-def _build_greedy_lig_map(font: TTFont, enabled_features: set[str]) -> dict[tuple[str, ...], tuple[str, str]]:
-    """汇总激活的连字表并记录触发该连字的 feature 标签。"""
-    merged: dict[tuple[str, ...], tuple[str, str]] = {}
-    for tag in ("liga", "dlig"):
-        if tag not in enabled_features:
-            continue
-        for seq, target in read_ligature_map(font, tag).items():
-            merged[seq] = (target, tag)
-    return merged
+class _PreviewFontBundle:
+    """缓存预读取的 TTFont、cmap 与 GSUB/GPOS 查找表（P6）。"""
+
+    def __init__(self, font: TTFont) -> None:
+        self.font = font
+        self.upem = float(font["head"].unitsPerEm)
+        hhea = font["hhea"]
+        self.vert_origin_y = (float(hhea.ascent) + float(hhea.descent)) / 2.0 + 0.5 * self.upem
+        self.em_bottom = self.vert_origin_y - self.upem
+        self.cmap: dict[int, str] = font.getBestCmap() or {}
+        self.hmtx = font["hmtx"].metrics
+        self.vmtx = font["vmtx"].metrics if "vmtx" in font else {}
+        self.vert_map = read_single_subst_map(font, "vert")
+        self.salt_map = read_single_subst_map(font, "salt")
+        self.ss01_map = read_single_subst_map(font, "ss01")
+        self.liga_map = read_ligature_map(font, "liga")
+        self.dlig_map = read_ligature_map(font, "dlig")
+        self.vpal_adj = _read_gpos_single_adjustments(font, "vpal")
+        self.vhal_adj = _read_gpos_single_adjustments(font, "vhal")
+        self.vkrn_adj = _read_gpos_vkrn_pairs(font)
+
+
+def _is_cjk_or_kana_char(ch: str) -> bool:
+    if len(ch) != 1:
+        return False
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+    )
+
+
+def _char_highlighted_by_item(
+    ch: str,
+    feats: list[str],
+    is_new: bool,
+    highlight_item_id: str | None,
+    ruler: dict[str, Any],
+) -> bool:
+    if not highlight_item_id:
+        return False
+    if highlight_item_id in ("pu.h_pos", "pu.grid", "pu.v_wire", "pu.v_gen"):
+        puncts = ruler.get("punctuation", {})
+        return any(c in puncts for c in ch)
+    if highlight_item_id == "pu.quote":
+        return any(c in "“”‘’" for c in ch)
+    if highlight_item_id == "pu.kana":
+        return any(c in SMALL_KANA for c in ch)
+    if highlight_item_id == "pu.colon":
+        return any(c in "：；" for c in ch)
+    if highlight_item_id in ("lg.exclaim", "lg.slant", "lg.slant_lig"):
+        return any(c in "！？" for c in ch) or ("dlig" in feats or "salt/ss01" in feats)
+    if highlight_item_id == "lg.wave":
+        return any(c in "〜～" for c in ch)
+    if highlight_item_id == "lg.dash":
+        return "—" in ch
+    if highlight_item_id == "lg.ellipsis":
+        return "…" in ch
+    if highlight_item_id == "gp.vhal":
+        return "vhal" in feats or any(c in "、。，．「」『』（）《》〈〉【】〔〕｛｝［］“”‘’" for c in ch)
+    if highlight_item_id == "gp.vkrn":
+        return "vkrn" in feats or any(c in "、。，．「」『』（）！？：；・" for c in ch)
+    if highlight_item_id in ("gp.vpal", "vm.tsb"):
+        return all(_is_cjk_or_kana_char(c) for c in ch)
+    if highlight_item_id == "vm.blank_adv":
+        return any(c in ("\u3000", " ") for c in ch)
+    return is_new or bool(feats)
 
 
 def _layout_preview_svg(
-    font: TTFont,
+    bundle: _PreviewFontBundle,
     text: str,
     direction: str,
     features: dict[str, bool],
-    orig_glyph_set: set[str],
+    orig_glyph_count: int,
+    ruler: dict[str, Any],
+    highlight_item_id: str | None = None,
 ) -> dict[str, Any]:
-    """使用 FontTools 轻量模拟横排/竖排整形与 SVG 路径输出（不调用 uharfbuzz）。"""
-    upem = float(font["head"].unitsPerEm)
-    hhea = font["hhea"]
-    vhea = font["vhea"] if "vhea" in font else None
-    hmtx = font["hmtx"].metrics
-    vmtx = font["vmtx"].metrics if "vmtx" in font else {}
-    cmap = font.getBestCmap() or {}
-
-    if vhea is not None:
-        h_mid = (float(hhea.ascent) + float(hhea.descent)) / 2.0
-        vert_origin_y = h_mid + 0.5 * upem
-    else:
-        vert_origin_y = (float(hhea.ascent) + float(hhea.descent)) / 2.0 + 0.5 * upem
-    em_bottom = vert_origin_y - upem
-
+    """使用缓存后的 FontTools 映射表进行轻量确定性排版（不调用 uharfbuzz）。"""
+    upem = bundle.upem
+    vert_origin_y = bundle.vert_origin_y
+    em_bottom = bundle.em_bottom
+    cmap = bundle.cmap
+    hmtx = bundle.hmtx
+    vmtx = bundle.vmtx
     is_vert = direction == "vertical"
+    font = bundle.font
+    glyph_id_map = font.getReverseGlyphMap()
+
     en_feats: set[str] = set()
     if is_vert and features.get("vert", True):
         en_feats.add("vert")
@@ -173,19 +233,26 @@ def _layout_preview_svg(
         if features.get(tag, True):
             en_feats.add(tag)
 
-    # 读取 GSUB：按设计稿 Lookup 顺序依次替换
-    vert_map = read_single_subst_map(font, "vert") if "vert" in en_feats else {}
-    salt_map = read_single_subst_map(font, "salt") if "salt" in en_feats else {}
-    ss01_map = read_single_subst_map(font, "ss01") if "ss01" in en_feats else {}
-    slant_map = {**ss01_map, **salt_map}
-    lig_map = _build_greedy_lig_map(font, en_feats)
+    vert_map = bundle.vert_map if "vert" in en_feats else {}
+    slant_map: dict[str, str] = {}
+    if "ss01" in en_feats:
+        slant_map.update(bundle.ss01_map)
+    if "salt" in en_feats:
+        slant_map.update(bundle.salt_map)
 
-    tokens: list[dict[str, Any]] = []
-    for ch in text:
-        gn = cmap.get(ord(ch), ".notdef")
-        tokens.append({"ch": ch, "gn": gn, "feats": []})
+    lig_map: dict[tuple[str, ...], tuple[str, str]] = {}
+    if "liga" in en_feats:
+        for seq, target in bundle.liga_map.items():
+            lig_map[seq] = (target, "liga")
+    if "dlig" in en_feats:
+        for seq, target in bundle.dlig_map.items():
+            lig_map[seq] = (target, "dlig")
 
-    # 1. 基础 vert（保留单字替换，但若后接波浪连字，允许 wave_liga 在第 ② 步先跑或由两个映射覆盖）
+    tokens: list[dict[str, Any]] = [
+        {"ch": ch, "gn": cmap.get(ord(ch), ".notdef"), "feats": []}
+        for ch in text
+    ]
+
     if "vert" in en_feats:
         for tok in tokens:
             rep = vert_map.get(tok["gn"])
@@ -193,7 +260,6 @@ def _layout_preview_svg(
                 tok["gn"] = rep
                 tok["feats"].append("vert")
 
-    # 2. salt / ss01 替换
     if slant_map:
         for tok in tokens:
             rep = slant_map.get(tok["gn"])
@@ -201,7 +267,6 @@ def _layout_preview_svg(
                 tok["gn"] = rep
                 tok["feats"].append("salt/ss01")
 
-    # 3. 贪心最长优先连字匹配（5 -> 4 -> 3 -> 2）
     if lig_map:
         max_len = max((len(k) for k in lig_map), default=2)
         new_tokens: list[dict[str, Any]] = []
@@ -214,7 +279,6 @@ def _layout_preview_svg(
                     lig_gn, feat_tag = lig_map[seq]
                     chars = "".join(tokens[i + k]["ch"] for k in range(L))
                     feats = [feat_tag]
-                    # 第 ③ 步兜底 vert：如果横排连字后仍在竖排且 vert_map 中存在目标，再次转为竖排变体
                     if "vert" in en_feats and lig_gn in vert_map:
                         lig_gn = vert_map[lig_gn]
                         feats.append("vert")
@@ -227,46 +291,45 @@ def _layout_preview_svg(
                 i += 1
         tokens = new_tokens
 
-    # 4. 读取 GPOS 竖排调整（仅竖排模式）
-    vpal_adj = _read_gpos_single_adjustments(font, "vpal") if (is_vert and "vpal" in en_feats) else {}
-    vhal_adj = _read_gpos_single_adjustments(font, "vhal") if (is_vert and "vhal" in en_feats) else {}
-    vkrn_adj = _read_gpos_vkrn_pairs(font) if (is_vert and "vkrn" in en_feats) else {}
+    vpal_adj = bundle.vpal_adj if (is_vert and "vpal" in en_feats) else {}
+    vhal_adj = bundle.vhal_adj if (is_vert and "vhal" in en_feats) else {}
+    vkrn_adj = bundle.vkrn_adj if (is_vert and "vkrn" in en_feats) else {}
 
-    # 5. 生成 SVG 绘制坐标
     items: list[dict[str, Any]] = []
     if not is_vert:
         cursor_x = 0.0
         for tok in tokens:
             gn = tok["gn"]
             aw = float(hmtx.get(gn, (int(upem), 0))[0])
-            d = glyph_to_svg_d(font, gn)
+            gid = glyph_id_map.get(gn, -1)
+            is_new = gid >= orig_glyph_count
+            hl = _char_highlighted_by_item(tok["ch"], tok["feats"], is_new, highlight_item_id, ruler)
             items.append(
                 {
                     "char": tok["ch"],
                     "glyph": gn,
-                    "d": d,
+                    "d": glyph_to_svg_d(font, gn),
                     "ox": round(cursor_x, 1),
                     "oy": 0.0,
                     "adv": round(aw, 1),
                     "box_w": round(aw, 1),
                     "box_h": round(upem, 1),
                     "features": tok["feats"],
-                    "is_new": gn not in orig_glyph_set,
+                    "is_new": is_new,
+                    "highlighted": hl,
                 }
             )
             cursor_x += aw
-        total_w = max(cursor_x, upem)
         return {
             "direction": "horizontal",
             "upem": upem,
             "em_bottom": em_bottom,
             "vert_origin_y": vert_origin_y,
-            "width": round(total_w, 1),
+            "width": round(max(cursor_x, upem), 1),
             "height": round(upem, 1),
             "items": items,
         }
 
-    # 竖排布局：y 向下为正的展示坐标系，每格水平居于 0..upem，基线变换由前端绘制
     cursor_y = 0.0
     for idx, tok in enumerate(tokens):
         gn = tok["gn"]
@@ -277,9 +340,11 @@ def _layout_preview_svg(
         if gn in vhal_adj:
             yp += vhal_adj[gn][0]
             ya += vhal_adj[gn][1]
+            tok["feats"] = [*tok["feats"], "vhal"]
         elif gn in vpal_adj:
             yp += vpal_adj[gn][0]
             ya += vpal_adj[gn][1]
+            tok["feats"] = [*tok["feats"], "vpal"]
 
         krn_ya = 0
         if idx + 1 < len(tokens):
@@ -288,14 +353,15 @@ def _layout_preview_svg(
                 tok["feats"] = [*tok["feats"], "vkrn"]
 
         eff_vadv = max(0.25 * upem, v_adv + ya + krn_ya)
-        # 在前端局部格坐标中，字体 y 原点位于 cell_y + vert_origin_y - yp
-        d = glyph_to_svg_d(font, gn)
+        gid = glyph_id_map.get(gn, -1)
+        is_new = gid >= orig_glyph_count
+        hl = _char_highlighted_by_item(tok["ch"], tok["feats"], is_new, highlight_item_id, ruler)
         x_center_shift = (upem - aw) * 0.5 if abs(aw - upem) > 1.0 else 0.0
         items.append(
             {
                 "char": tok["ch"],
                 "glyph": gn,
-                "d": d,
+                "d": glyph_to_svg_d(font, gn),
                 "ox": round(x_center_shift, 1),
                 "oy": round(cursor_y, 1),
                 "yp": yp,
@@ -303,7 +369,8 @@ def _layout_preview_svg(
                 "box_w": round(max(upem, aw), 1),
                 "box_h": round(eff_vadv, 1),
                 "features": tok["feats"],
-                "is_new": gn not in orig_glyph_set,
+                "is_new": is_new,
+                "highlighted": hl,
             }
         )
         cursor_y += eff_vadv
@@ -320,12 +387,18 @@ def _layout_preview_svg(
 
 
 class RepairProject:
-    """修字台独立状态与构建管理器。"""
+    """修字台独立状态与双档构建管理器。"""
 
-    def __init__(self) -> None:
+    def __init__(self, background_verify_delay: float = 0.8) -> None:
         self._lock = threading.RLock()
         self.ruler: dict[str, Any] = load_default_ruler()
+        self.background_verify_delay = background_verify_delay
+        self.restore_undeclared_tables: bool = True  # O6: 测试可置 False 验证隐藏越界
+
         self.orig_bytes: bytes | None = None
+        self._orig_font: TTFont | None = None
+        self._orig_glyph_count: int = 0
+        self._font_cache: dict[str, Any] = {}
         self.orig_path: str = ""
         self.file_name: str = ""
         self.font_info: dict[str, Any] = {}
@@ -333,30 +406,71 @@ class RepairProject:
         self.findings: dict[str, dict[str, Any]] = {}
         self.recipe: dict[str, Any] = self._blank_recipe("standard")
         self._touched_params: dict[str, set[str]] = {}
+
+        self._version: int = 0
+        self._verify_status: str = "idle"  # idle / pending / running / passed / failed
+        self._verify_timer: threading.Timer | None = None
         self._cached_bytes: bytes | None = None
+        self._cached_ctx: RepairContext | None = None
         self._cached_report: dict[str, Any] | None = None
         self._cached_verify: dict[str, Any] | None = None
         self._dirty_unsaved: bool = False
+        self._last_build_ms: float = 0.0
+        self._last_verify_ms: float = 0.0
+
+        # U4 撤销/重做栈
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+
+        # P6 预览缓存（原字体按 sha 缓存，修后字体按版本号缓存）
+        self._orig_preview_bundle: _PreviewFontBundle | None = None
+        self._after_preview_version: int = -1
+        self._after_preview_bundle: _PreviewFontBundle | None = None
+        self._solo_cache: dict[str, tuple[int, _PreviewFontBundle]] = {}
 
     def _blank_recipe(self, profile: str = "standard", hint: str = "") -> dict[str, Any]:
         prof = "handwriting" if profile == "handwriting" else "standard"
         items_cfg: dict[str, dict[str, Any]] = {}
         for item in ALL_REPAIR_ITEMS:
             cfg = copy.deepcopy(item.defaults.get(prof, {"enabled": False}))
-            cfg["enabled"] = False  # 强制默认全部关闭
+            cfg["enabled"] = False
             items_cfg[item.id] = cfg
         return {
             "schema": "nekotype.repair.v1",
             "app": f"{APP_EN_NAME} {APP_VERSION}",
             "source_font_hint": hint,
             "profile": prof,
+            "tolerance": 80 if prof == "handwriting" else 20,  # O5: 可调容差
             "items": items_cfg,
         }
 
-    def _invalidate_cache(self, mark_dirty: bool = True) -> None:
+    def _cancel_verify_timer(self) -> None:
+        if self._verify_timer is not None:
+            self._verify_timer.cancel()
+            self._verify_timer = None
+
+    def _push_undo_snapshot(self) -> None:
+        snap = {
+            "recipe": copy.deepcopy(self.recipe),
+            "touched": {k: set(v) for k, v in self._touched_params.items()},
+        }
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def _invalidate_cache(self, mark_dirty: bool = True, bump_version: bool = True) -> None:
+        self._cancel_verify_timer()
+        if bump_version:
+            self._version += 1
         self._cached_bytes = None
+        self._cached_ctx = None
         self._cached_report = None
         self._cached_verify = None
+        self._after_preview_version = -1
+        self._after_preview_bundle = None
+        self._solo_cache.clear()
+        self._verify_status = "pending" if self.has_any_enabled() else "passed"
         if mark_dirty:
             self._dirty_unsaved = self.has_any_enabled()
 
@@ -377,30 +491,55 @@ class RepairProject:
 
     def load_font_bytes(self, raw_bytes: bytes, file_name: str = "font.ttf") -> dict[str, Any]:
         with self._lock:
+            t0 = time.perf_counter()
             font = self._parse_readonly_font(raw_bytes)
             if "fvar" in font or "CFF2" in font:
                 raise ValueError("修字台暂不支持可变字体（fvar / CFF2），请先导出静态实例。")
             if "head" not in font or "hmtx" not in font or "cmap" not in font:
                 raise ValueError("无效的字体文件：缺少 head / hmtx / cmap 表。")
 
+            # 保留从未被 detect() 反编译污染的干净只读字体，供 diff_fonts / verify / 还原未改表使用
+            self._cancel_verify_timer()
             self.orig_bytes = raw_bytes
+            self._orig_font = font
+            self._orig_glyph_count = len(font.getGlyphOrder())
+            self._font_cache = {}
             self.file_name = file_name
             if not file_name or file_name == "NekoDemoGothic.ttf":
                 self.orig_path = ""
-            self.font_info = get_font_basic_info(font, file_name=file_name, font_bytes=raw_bytes)
-            self.style_info = detect_font_style(font)
+
+            # 临时用独立句柄做基本元信息、风格和体检（不反编译污染 self._orig_font）
+            audit_font = self._parse_readonly_font(raw_bytes)
+            self.font_info = get_font_basic_info(audit_font, file_name=file_name, font_bytes=raw_bytes)
+            sha = self.font_info.get("sha256") or hashlib.sha256(raw_bytes).hexdigest()
+
+            # P7: 命中 sha256 体检缓存时直接复用
+            if sha in _FONT_AUDIT_CACHE:
+                cached_style, cached_findings = _FONT_AUDIT_CACHE[sha]
+                _FONT_AUDIT_CACHE.move_to_end(sha)
+                self.style_info = copy.deepcopy(cached_style)
+                self.findings = copy.deepcopy(cached_findings)
+            else:
+                self.style_info = detect_font_style(audit_font)
+                self.findings = {}
+                for item in ALL_REPAIR_ITEMS:
+                    self.findings[item.id] = item.detect(audit_font, self.ruler).to_dict()
+                _FONT_AUDIT_CACHE[sha] = (copy.deepcopy(self.style_info), copy.deepcopy(self.findings))
+                if len(_FONT_AUDIT_CACHE) > _AUDIT_CACHE_LIMIT:
+                    _FONT_AUDIT_CACHE.popitem(last=False)
+
             rec_profile = str(self.style_info.get("recommended", "standard"))
-
-            self.findings = {}
-            for item in ALL_REPAIR_ITEMS:
-                fd = item.detect(font, self.ruler)
-                self.findings[item.id] = fd.to_dict()
-
             self.recipe = self._blank_recipe(rec_profile, hint=file_name)
             self._touched_params = {}
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self._orig_preview_bundle = None
             self._dirty_unsaved = False
-            self._invalidate_cache(mark_dirty=False)
-            self._ensure_built_locked()
+            self._invalidate_cache(mark_dirty=False, bump_version=True)
+
+            # P7: 全项关闭时跳过构建与耗时核验，直接构造零改动静态状态
+            self._run_fast_build_locked()
+            self._last_build_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             return self.get_state()
 
     def load_font_file(self, fpath: str) -> dict[str, Any]:
@@ -410,7 +549,7 @@ class RepairProject:
         if p.suffix.lower() not in (".ttf", ".otf"):
             raise ValueError("仅支持 .ttf / .otf 字体文件。")
         raw = p.read_bytes()
-        state = self.load_font_bytes(raw, file_name=p.name)
+        self.load_font_bytes(raw, file_name=p.name)
         with self._lock:
             self.orig_path = str(p.resolve())
         return self.get_state()
@@ -425,65 +564,125 @@ class RepairProject:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("请先打开字体文件。")
+            self._push_undo_snapshot()
             prof = "handwriting" if profile == "handwriting" else "standard"
+            old_prof = self.recipe.get("profile", "standard")
             self.recipe["profile"] = prof
+
+            changed_params: list[dict[str, Any]] = []
+            # 若用户没有手改过全局容差，则跟随新风格同步容差
+            if "tolerance" not in self._touched_params.get("__global__", set()):
+                old_tol = self.recipe.get("tolerance", 20)
+                new_tol = 80 if prof == "handwriting" else 20
+                if old_tol != new_tol:
+                    self.recipe["tolerance"] = new_tol
+                    changed_params.append({
+                        "item_id": "__global__",
+                        "title": "全局偏离容差",
+                        "key": "tolerance",
+                        "old": old_tol,
+                        "new": new_tol,
+                    })
+
             for item in ALL_REPAIR_ITEMS:
                 cur_cfg = self.recipe["items"].setdefault(item.id, {"enabled": False})
                 rec_defaults = item.defaults.get(prof, {})
                 touched = self._touched_params.get(item.id, set())
-                # 只更新用户尚未手动覆盖的非 enabled 参数推荐值，绝不重置已勾选的开关
                 for k, v in rec_defaults.items():
-                    if k == "enabled":
+                    if k == "enabled" or k in touched:
                         continue
-                    if k not in touched:
+                    old_v = cur_cfg.get(k)
+                    if old_v != v:
                         cur_cfg[k] = copy.deepcopy(v)
-            self._invalidate_cache(mark_dirty=self.has_any_enabled())
-            self._ensure_built_locked()
-            return self.get_state()
+                        if cur_cfg.get("enabled") or old_prof != prof:
+                            changed_params.append({
+                                "item_id": item.id,
+                                "title": item.title,
+                                "key": k,
+                                "old": old_v,
+                                "new": v,
+                            })
 
-    def apply_recommended(self) -> dict[str, Any]:
+            self._invalidate_cache(mark_dirty=self.has_any_enabled())
+            self._run_fast_build_and_schedule_verify_locked()
+            st = self.get_state()
+            st["changed_params"] = changed_params
+            return st
+
+    def set_tolerance(self, tolerance: int) -> dict[str, Any]:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("请先打开字体文件。")
+            self._push_undo_snapshot()
+            self.recipe["tolerance"] = max(0, min(300, int(tolerance)))
+            self._touched_params.setdefault("__global__", set()).add("tolerance")
+            self._invalidate_cache(mark_dirty=self.has_any_enabled())
+            self._run_fast_build_and_schedule_verify_locked()
+            return self.get_state()
+
+    def get_recommended_plan(self) -> list[dict[str, Any]]:
+        """U11: 返回逐项可勾选的推荐清单（含推荐理由，不直接修改工程开关）。"""
+        with self._lock:
+            if not self.orig_bytes:
+                return []
             prof = self.recipe.get("profile", "standard")
             items_cfg = self.recipe["items"]
+            plan: list[dict[str, Any]] = []
+            for item in ALL_REPAIR_ITEMS:
+                fd = self.findings.get(item.id, {})
+                rec = False
+                reason = fd.get("summary") or item.why
+                if item.id in SAFE_RECOMMENDED_IDS and fd.get("need_fix", False):
+                    rec = not (item.id == "gp.vkrn" and fd.get("already_exists", False))
+                elif item.id == "gp.vpal" and prof == "handwriting" and fd.get("need_fix", False):
+                    rec = True
+                elif item.id in ("lg.dash", "lg.ellipsis") and prof == "standard" and fd.get("need_fix", False):
+                    rec = True
+                if rec:
+                    plan.append({
+                        "id": item.id,
+                        "group": item.group,
+                        "title": item.title,
+                        "risk": item.risk,
+                        "reason": reason,
+                        "already_enabled": bool(items_cfg.get(item.id, {}).get("enabled", False)),
+                        "selected": True,
+                    })
+            return plan
 
-            # 通用低/中风险推荐项（根据体检诊断结果决定是否启用）
-            for item_id in SAFE_RECOMMENDED_IDS:
-                fd = self.findings.get(item_id, {})
-                if fd.get("need_fix", False):
-                    if item_id == "gp.vkrn":
-                        # 仅当不存在时推荐
-                        items_cfg[item_id]["enabled"] = not fd.get("already_exists", False)
-                    else:
-                        items_cfg[item_id]["enabled"] = True
+    def apply_recommended(self, selected_ids: list[str] | None = None) -> dict[str, Any]:
+        with self._lock:
+            if not self.orig_bytes:
+                raise ValueError("请先打开字体文件。")
+            self._push_undo_snapshot()
+            items_cfg = self.recipe["items"]
 
-            if prof == "handwriting":
-                fd_vpal = self.findings.get("gp.vpal", {})
-                if fd_vpal.get("need_fix", False):
-                    items_cfg["gp.vpal"]["enabled"] = True
-                items_cfg["lg.dash"]["enabled"] = False
-                items_cfg["lg.ellipsis"]["enabled"] = False
+            if selected_ids is not None:
+                valid = set(selected_ids)
+                for item in ALL_REPAIR_ITEMS:
+                    if item.id in valid:
+                        for dep in item.requires:
+                            items_cfg.setdefault(dep, {})["enabled"] = True
+                        items_cfg.setdefault(item.id, {})["enabled"] = True
             else:
-                items_cfg["gp.vpal"]["enabled"] = False
-                for extra_lg in ("lg.dash", "lg.ellipsis"):
-                    if self.findings.get(extra_lg, {}).get("need_fix", False):
-                        items_cfg[extra_lg]["enabled"] = True
+                for entry in self.get_recommended_plan():
+                    items_cfg.setdefault(entry["id"], {})["enabled"] = True
 
             self._invalidate_cache(mark_dirty=True)
-            self._ensure_built_locked()
+            self._run_fast_build_and_schedule_verify_locked()
             return self.get_state()
 
     def reset_all_items(self) -> dict[str, Any]:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("请先打开字体文件。")
+            self._push_undo_snapshot()
             prof = self.recipe.get("profile", "standard")
             self.recipe = self._blank_recipe(prof, hint=self.file_name)
             self._touched_params = {}
             self._dirty_unsaved = False
             self._invalidate_cache(mark_dirty=False)
-            self._ensure_built_locked()
+            self._run_fast_build_locked()
             return self.get_state()
 
     def set_item(
@@ -510,9 +709,11 @@ class RepairProject:
                         "missing_deps": missing,
                         "missing_titles": [REPAIR_ITEM_MAP[d].title for d in missing if d in REPAIR_ITEM_MAP],
                     }
-                if missing and auto_enable_deps:
-                    for dep in missing:
-                        items_cfg.setdefault(dep, {})["enabled"] = True
+
+            self._push_undo_snapshot()
+            if patch.get("enabled") is True and item.requires and auto_enable_deps:
+                for dep in item.requires:
+                    items_cfg.setdefault(dep, {})["enabled"] = True
 
             cur_cfg = items_cfg.setdefault(item_id, {"enabled": False})
             touched = self._touched_params.setdefault(item_id, set())
@@ -521,54 +722,86 @@ class RepairProject:
                 if k != "enabled":
                     touched.add(k)
 
-            # 如果关闭了某项，级联关闭依赖它的开启项
+            # U3: 级联关闭下游项时不悄悄关闭，返回完整清单供前端提示 + 提供撤销
+            auto_disabled: list[dict[str, str]] = []
             if patch.get("enabled") is False:
-                for other in ALL_REPAIR_ITEMS:
-                    if item_id in other.requires and items_cfg.get(other.id, {}).get("enabled", False):
-                        items_cfg[other.id]["enabled"] = False
+                changed_flag = True
+                while changed_flag:
+                    changed_flag = False
+                    for other in ALL_REPAIR_ITEMS:
+                        if (
+                            items_cfg.get(other.id, {}).get("enabled", False)
+                            and any(not items_cfg.get(dep, {}).get("enabled", False) for dep in other.requires)
+                        ):
+                            items_cfg[other.id]["enabled"] = False
+                            auto_disabled.append({"id": other.id, "title": other.title})
+                            changed_flag = True
 
             self._invalidate_cache(mark_dirty=True)
-            self._ensure_built_locked()
-            return {"ok": True, "state": self.get_state()}
+            self._run_fast_build_and_schedule_verify_locked()
+            st = self.get_state()
+            st["auto_disabled"] = auto_disabled
+            return {"ok": True, "auto_disabled": auto_disabled, "state": st}
 
-    def _make_context(self, font: TTFont) -> RepairContext:
-        prof = self.recipe.get("profile", "standard")
+    def undo(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._undo_stack or not self.orig_bytes:
+                raise ValueError("没有可撤销的修字操作。")
+            self._redo_stack.append({
+                "recipe": copy.deepcopy(self.recipe),
+                "touched": {k: set(v) for k, v in self._touched_params.items()},
+            })
+            snap = self._undo_stack.pop()
+            self.recipe = snap["recipe"]
+            self._touched_params = snap["touched"]
+            self._invalidate_cache(mark_dirty=self.has_any_enabled())
+            self._run_fast_build_and_schedule_verify_locked()
+            return self.get_state()
+
+    def redo(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._redo_stack or not self.orig_bytes:
+                raise ValueError("没有可重做的修字操作。")
+            self._undo_stack.append({
+                "recipe": copy.deepcopy(self.recipe),
+                "touched": {k: set(v) for k, v in self._touched_params.items()},
+            })
+            snap = self._redo_stack.pop()
+            self.recipe = snap["recipe"]
+            self._touched_params = snap["touched"]
+            self._invalidate_cache(mark_dirty=self.has_any_enabled())
+            self._run_fast_build_and_schedule_verify_locked()
+            return self.get_state()
+
+    def _make_context(self, font: TTFont, prof_override: str | None = None) -> RepairContext:
+        prof = prof_override or self.recipe.get("profile", "standard")
         mode = "ink_center" if prof == "handwriting" else "hhea_mid"
         y_top, y_info = compute_vert_origin_y(font, baseline_mode=mode, style_info=self.style_info)
-        tol = 80 if prof == "handwriting" else 20
+        default_tol = 80 if prof == "handwriting" else 20
+        tol = int(self.recipe.get("tolerance", default_tol))
         return RepairContext(
             profile=prof,
             vert_origin_y=y_top,
             vert_origin_info=y_info,
             ruler=self.ruler,
             tolerance_1000=tol,
+            font_cache=self._font_cache,
         )
 
-    def _build_internal_locked(self) -> tuple[bytes, dict[str, Any], dict[str, Any]]:
-        if not self.orig_bytes:
-            raise ValueError("尚未打开字体文件。")
-
-        cfg_map = self.recipe["items"]
-        enabled_items = [it for it in ALL_REPAIR_ITEMS if cfg_map.get(it.id, {}).get("enabled", False)]
-
+    def _compile_bytes_for_config(
+        self,
+        cfg_map: dict[str, dict[str, Any]],
+        enabled_items: list[RepairItem],
+    ) -> tuple[bytes, RepairContext]:
+        assert self.orig_bytes is not None
+        assert self._orig_font is not None
         if not enabled_items:
-            font_ro = self._parse_readonly_font(self.orig_bytes)
-            ctx = self._make_context(font_ro)
-            verify_res = verify_repair_footprint(
-                self.orig_bytes,
-                self.orig_bytes,
-                [],
-                cfg_map,
-                font_ro,
-                ctx,
-            )
-            report = build_repair_report(self.orig_bytes, ALL_REPAIR_ITEMS, cfg_map, ctx, verify_res)
-            return self.orig_bytes, verify_res, report
+            ctx = self._make_context(self._orig_font)
+            return self.orig_bytes, ctx
 
         font = self._parse_readonly_font(self.orig_bytes)
         ctx = self._make_context(font)
 
-        # 如果启用了 vm.tsb 的显式 baseline_mode，先更新 ctx.vert_origin_y
         tsb_cfg = cfg_map.get("vm.tsb", {})
         if tsb_cfg.get("enabled"):
             tsb_mode = str(tsb_cfg.get("baseline_mode", "hhea_mid"))
@@ -576,14 +809,11 @@ class RepairProject:
             ctx.vert_origin_y = y_top
             ctx.vert_origin_info = y_info
 
-        # 第一阶段：字形与度量项（把 vm.recalc / nm.* 放到 OpenType 合并之后）
-        post_ot_ids = {"vm.recalc", "nm.rename", "nm.drop_ja"}
+        # O5: 按 RepairItem.stage 自动划分字形/OT 阶段与后置收尾阶段
         for item in enabled_items:
-            if item.id in post_ot_ids:
-                continue
-            item.apply(font, cfg_map.get(item.id, {}), ctx)
+            if item.stage != "post_ot":
+                item.apply(font, cfg_map.get(item.id, {}), ctx)
 
-        # 第二阶段：GSUB / GPOS 增量写回（严格 6 步有序 + 不删原规则）
         if any([ctx.vert_map, ctx.wave_liga_map, ctx.fallback_vert_map, ctx.slant_map, ctx.dlig_map]):
             apply_gsub_incremental(
                 font,
@@ -601,55 +831,186 @@ class RepairProject:
                 vkrn_pairs=ctx.vkrn_pairs or None,
             )
 
-        # 第三阶段：重算极值 / 命名导出
         for item in enabled_items:
-            if item.id in post_ot_ids:
+            if item.stage == "post_ot":
                 item.apply(font, cfg_map.get(item.id, {}), ctx)
 
-        # 保留修字台从未声明修改的原表原始二进制字节（如被只读反编译过的 cmap / OS/2 / name 等），
-        # 避免 FontTools 重编译造成 2 字节对齐差异，真正做到“未修之表逐字节原封不动”
-        from fontTools.ttLib.tables.DefaultTable import DefaultTable
-
-        orig_ro = self._parse_readonly_font(self.orig_bytes)
-        declared_tables: set[str] = set()
-        for item in enabled_items:
-            fp = item.footprint(orig_ro, cfg_map.get(item.id, {}), ctx)
-            declared_tables |= fp.tables | fp.may_add_tables
-        for tag in list(orig_ro.keys()):
-            if tag in ("GlyphOrder", "head", "loca", "maxp", "post", "hhea", "vhea", "hmtx", "vmtx", "glyf", "CFF "):
-                continue
-            if tag not in declared_tables and tag in font:
-                raw_tbl = DefaultTable(tag)
-                raw_tbl.data = orig_ro.getTableData(tag)
-                font.tables[tag] = raw_tbl
+        # O6: 测试可关闭 restore_undeclared_tables，平时保留未声明原表字节以保证逐字节零差异
+        if self.restore_undeclared_tables:
+            declared_tables: set[str] = set()
+            for item in enabled_items:
+                fp = item.footprint(self._orig_font, cfg_map.get(item.id, {}), ctx)
+                declared_tables |= fp.tables | fp.may_add_tables
+            for tag in list(self._orig_font.keys()):
+                if tag in ("GlyphOrder", "head", "loca", "maxp", "post", "hhea", "vhea", "hmtx", "vmtx", "glyf", "CFF "):
+                    continue
+                if tag not in declared_tables and tag in font:
+                    raw_tbl = DefaultTable(tag)
+                    raw_tbl.data = self._orig_font.getTableData(tag)
+                    font.tables[tag] = raw_tbl
 
         out = io.BytesIO()
         font.save(out)
-        new_bytes = out.getvalue()
+        return out.getvalue(), ctx
 
+    def _run_fast_build_locked(self) -> None:
+        """快速档（P2）：构建字节与快速报告，不阻塞在全量核验。"""
+        assert self.orig_bytes is not None
+        assert self._orig_font is not None
+        t0 = time.perf_counter()
+        cfg_map = self.recipe["items"]
+        enabled_items = [it for it in ALL_REPAIR_ITEMS if cfg_map.get(it.id, {}).get("enabled", False)]
+        new_bytes, ctx = self._compile_bytes_for_config(cfg_map, enabled_items)
+        self._cached_bytes = new_bytes
+        self._cached_ctx = ctx
+        if not enabled_items:
+            self._verify_status = "passed"
+            verify_res = {
+                "passed": True,
+                "errors": [],
+                "diff": {
+                    "added_tables": [],
+                    "removed_tables": [],
+                    "changed_tables": [],
+                    "added_glyphs": [],
+                    "added_gids": [],
+                    "modified_glyphs": [],
+                    "changed_hmtx": [],
+                    "changed_vmtx": [],
+                    "changed_tsb": [],
+                    "changed_vadv": [],
+                    "changed_hhea_fields": [],
+                    "changed_vhea_fields": [],
+                    "changed_os2_fields": [],
+                    "changed_head_fields": [],
+                    "changed_cmap_cps": [],
+                    "sfnt_checksum_ok": True,
+                },
+                "summary": "全部修改项关闭：逐字节保持原字体不变 ✓",
+            }
+            self._cached_verify = verify_res
+            self._cached_report = build_repair_report(
+                self.orig_bytes,
+                ALL_REPAIR_ITEMS,
+                cfg_map,
+                ctx,
+                verify_res,
+                orig_font=self._orig_font,
+            )
+        else:
+            self._verify_status = "pending"
+            self._cached_verify = None
+            self._cached_report = build_fast_repair_report(
+                self._orig_font,
+                ALL_REPAIR_ITEMS,
+                cfg_map,
+                ctx,
+                has_any_enabled=True,
+                verify_status="pending",
+            )
+        self._last_build_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    def _run_fast_build_and_schedule_verify_locked(self) -> None:
+        self._run_fast_build_locked()
+        if not self.has_any_enabled():
+            return
+        if self.background_verify_delay <= 0:
+            return
+        target_ver = self._version
+        self._cancel_verify_timer()
+        timer = threading.Timer(self.background_verify_delay, self._run_background_verify, args=(target_ver,))
+        timer.daemon = True
+        self._verify_timer = timer
+        timer.start()
+
+    def _run_background_verify(self, target_version: int) -> None:
+        """P3: 后台线程带版本号运行完整核验，无锁比对后按 CAS 写回状态。"""
+        with self._lock:
+            if self._version != target_version or self.orig_bytes is None or self._cached_bytes is None:
+                return
+            self._verify_status = "running"
+            orig_bytes = self.orig_bytes
+            orig_font = self._orig_font
+            new_bytes = self._cached_bytes
+            cfg_snapshot = copy.deepcopy(self.recipe["items"])
+            enabled_items = [it for it in ALL_REPAIR_ITEMS if cfg_snapshot.get(it.id, {}).get("enabled", False)]
+            ctx_snapshot = copy.copy(self._cached_ctx) if self._cached_ctx is not None else self._make_context(orig_font)
+            ctx_snapshot.item_notes = copy.deepcopy(ctx_snapshot.item_notes)
+            ctx_snapshot.added_glyph_meta = copy.deepcopy(ctx_snapshot.added_glyph_meta)
+
+        t0 = time.perf_counter()
+        dummy_font = self._parse_readonly_font(new_bytes)
         verify_res = verify_repair_footprint(
-            self.orig_bytes,
+            orig_bytes,
             new_bytes,
             enabled_items,
-            cfg_map,
-            font,
-            ctx,
+            cfg_snapshot,
+            dummy_font,
+            ctx_snapshot,
+            orig_font=orig_font,
         )
-        report = build_repair_report(self.orig_bytes, ALL_REPAIR_ITEMS, cfg_map, ctx, verify_res)
-        return new_bytes, verify_res, report
+        full_report = build_repair_report(
+            orig_bytes,
+            ALL_REPAIR_ITEMS,
+            cfg_snapshot,
+            ctx_snapshot,
+            verify_res,
+            orig_font=orig_font,
+        )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    def _ensure_built_locked(self) -> None:
-        if self._cached_bytes is None or self._cached_report is None or self._cached_verify is None:
-            b, v, r = self._build_internal_locked()
-            self._cached_bytes = b
-            self._cached_verify = v
-            self._cached_report = r
+        with self._lock:
+            if self._version != target_version:
+                return
+            self._cached_verify = verify_res
+            self._cached_report = full_report
+            self._verify_status = "passed" if verify_res["passed"] else "failed"
+            self._last_verify_ms = elapsed_ms
+
+    def _ensure_full_verified_locked(self) -> None:
+        """同步保证当前版本的完整核验与完整报告已就绪（供 build_repaired_bytes / export 使用）。"""
+        assert self.orig_bytes is not None
+        assert self._orig_font is not None
+        if self._cached_bytes is None or self._cached_ctx is None:
+            self._run_fast_build_locked()
+        if self._cached_verify is not None and self._cached_report is not None and self._cached_report.get("mode") == "full":
+            return
+
+        self._cancel_verify_timer()
+        t0 = time.perf_counter()
+        cfg_map = self.recipe["items"]
+        enabled_items = [it for it in ALL_REPAIR_ITEMS if cfg_map.get(it.id, {}).get("enabled", False)]
+        assert self._cached_bytes is not None
+        assert self._cached_ctx is not None
+        parsed_new = self._parse_readonly_font(self._cached_bytes)
+        verify_res = verify_repair_footprint(
+            self.orig_bytes,
+            self._cached_bytes,
+            enabled_items,
+            cfg_map,
+            parsed_new,
+            self._cached_ctx,
+            orig_font=self._orig_font,
+        )
+        full_report = build_repair_report(
+            self.orig_bytes,
+            ALL_REPAIR_ITEMS,
+            cfg_map,
+            self._cached_ctx,
+            verify_res,
+            orig_font=self._orig_font,
+        )
+        self._cached_verify = verify_res
+        self._cached_report = full_report
+        self._verify_status = "passed" if verify_res["passed"] else "failed"
+        self._last_verify_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def build_repaired_bytes(self, force: bool = False) -> dict[str, Any]:
         with self._lock:
             if force:
                 self._cached_bytes = None
-            self._ensure_built_locked()
+                self._cached_verify = None
+            self._ensure_full_verified_locked()
             return {
                 "passed": bool(self._cached_verify and self._cached_verify["passed"]),
                 "report": self._cached_report,
@@ -660,7 +1021,7 @@ class RepairProject:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("尚未打开字体文件。")
-            self._ensure_built_locked()
+            self._ensure_full_verified_locked()
             assert self._cached_verify is not None
             assert self._cached_bytes is not None
             assert self._cached_report is not None
@@ -686,8 +1047,11 @@ class RepairProject:
             data = json.loads(raw_json)
             if not isinstance(data, dict) or data.get("schema") != "nekotype.repair.v1":
                 raise ValueError("不是有效的修字台配方（需 nekotype.repair.v1）。")
+            self._push_undo_snapshot()
             prof = "handwriting" if data.get("profile") == "handwriting" else "standard"
             base = self._blank_recipe(prof, hint=self.file_name)
+            if "tolerance" in data:
+                base["tolerance"] = int(data["tolerance"])
             in_items = data.get("items", {})
             if isinstance(in_items, dict):
                 for item_id, cfg in in_items.items():
@@ -695,19 +1059,55 @@ class RepairProject:
                         base["items"][item_id].update(copy.deepcopy(cfg))
             self.recipe = base
             self._invalidate_cache(mark_dirty=True)
-            self._ensure_built_locked()
+            self._run_fast_build_and_schedule_verify_locked()
             return self.get_state()
+
+    def _get_orig_preview_bundle_locked(self) -> _PreviewFontBundle:
+        if self._orig_preview_bundle is None:
+            assert self.orig_bytes is not None
+            # 预览专用字体句柄，防止与只读 self._orig_font 共享反编译状态
+            ro = self._parse_readonly_font(self.orig_bytes)
+            self._orig_preview_bundle = _PreviewFontBundle(ro)
+        return self._orig_preview_bundle
+
+    def _get_after_preview_bundle_locked(self, solo_item_id: str | None = None) -> _PreviewFontBundle:
+        if solo_item_id and solo_item_id in REPAIR_ITEM_MAP:
+            cached = self._solo_cache.get(solo_item_id)
+            if cached and cached[0] == self._version:
+                return cached[1]
+            # 仅启用当前项（及其必需依赖）构造临时预览
+            solo_cfg_map = copy.deepcopy(self.recipe["items"])
+            for k in solo_cfg_map:
+                solo_cfg_map[k]["enabled"] = False
+            target_item = REPAIR_ITEM_MAP[solo_item_id]
+            for dep in target_item.requires:
+                solo_cfg_map.setdefault(dep, {})["enabled"] = True
+            solo_cfg_map.setdefault(solo_item_id, {})["enabled"] = True
+            enabled_solo = [it for it in ALL_REPAIR_ITEMS if solo_cfg_map.get(it.id, {}).get("enabled", False)]
+            solo_bytes, _ = self._compile_bytes_for_config(solo_cfg_map, enabled_solo)
+            bundle = _PreviewFontBundle(self._parse_readonly_font(solo_bytes))
+            self._solo_cache[solo_item_id] = (self._version, bundle)
+            return bundle
+
+        if self._cached_bytes is None:
+            self._run_fast_build_locked()
+        if self._after_preview_bundle is None or self._after_preview_version != self._version:
+            assert self._cached_bytes is not None
+            self._after_preview_bundle = _PreviewFontBundle(self._parse_readonly_font(self._cached_bytes))
+            self._after_preview_version = self._version
+        return self._after_preview_bundle
 
     def preview_text(
         self,
         text: str,
         direction: str = "vertical",
         features: dict[str, bool] | None = None,
+        highlight_item_id: str | None = None,
+        solo_item_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("尚未打开字体文件。")
-            self._ensure_built_locked()
             feats = features if features is not None else {
                 "vert": True,
                 "liga": True,
@@ -718,17 +1118,33 @@ class RepairProject:
                 "vhal": True,
                 "vkrn": True,
             }
-            orig_font = self._parse_readonly_font(self.orig_bytes)
-            orig_order = set(orig_font.getGlyphOrder())
-            rep_bytes = self._cached_bytes or self.orig_bytes
-            rep_font = self._parse_readonly_font(rep_bytes)
+            orig_bundle = self._get_orig_preview_bundle_locked()
+            after_bundle = self._get_after_preview_bundle_locked(solo_item_id=solo_item_id)
 
-            before_svg = _layout_preview_svg(orig_font, text, direction, feats, orig_order)
-            after_svg = _layout_preview_svg(rep_font, text, direction, feats, orig_order)
+            before_svg = _layout_preview_svg(
+                orig_bundle,
+                text,
+                direction,
+                feats,
+                self._orig_glyph_count,
+                self.ruler,
+                highlight_item_id=highlight_item_id,
+            )
+            after_svg = _layout_preview_svg(
+                after_bundle,
+                text,
+                direction,
+                feats,
+                self._orig_glyph_count,
+                self.ruler,
+                highlight_item_id=highlight_item_id,
+            )
             return {
                 "text": text,
                 "direction": direction,
                 "features": feats,
+                "solo_item_id": solo_item_id,
+                "highlight_item_id": highlight_item_id,
                 "before": before_svg,
                 "after": after_svg,
             }
@@ -747,6 +1163,8 @@ class RepairProject:
                         "what": item.what,
                         "why": item.why,
                         "risk": item.risk,
+                        "stage": item.stage,
+                        "sample_text": item.sample_text,
                         "modifies_original_outlines": item.modifies_original_outlines,
                         "requires": list(item.requires),
                         "finding": self.findings.get(item.id, {}),
@@ -762,6 +1180,13 @@ class RepairProject:
                 "font_info": self.font_info,
                 "style_info": self.style_info,
                 "profile": self.recipe.get("profile", "standard"),
+                "tolerance": int(self.recipe.get("tolerance", 20)),
+                "version": self._version,
+                "verify_status": self._verify_status,
+                "last_build_ms": self._last_build_ms,
+                "last_verify_ms": self._last_verify_ms,
+                "can_undo": len(self._undo_stack) > 0,
+                "can_redo": len(self._redo_stack) > 0,
                 "groups_order": list(REPAIR_GROUPS_ORDER),
                 "items": items_meta,
                 "report": self._cached_report,

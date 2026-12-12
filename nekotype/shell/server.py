@@ -251,6 +251,9 @@ def create_server(
                         payload["system_fonts"] = list_system_fonts(query=q)
                     self._send_json(payload)
 
+                elif path == "/api/repair/recommended-plan":
+                    self._send_json({"ok": True, "plan": repair_proj.get_recommended_plan()})
+
                 elif path == "/api/repair/export":
                     kind = qs.get("kind", ["font"])[0]
                     if kind == "recipe":
@@ -387,7 +390,25 @@ def create_server(
                     self._send_json({"ok": True, **state})
 
                 elif path == "/api/repair/apply-recommended":
-                    state = repair_proj.apply_recommended()
+                    body = self._read_json()
+                    selected = body.get("selected_ids")
+                    if selected is not None and not isinstance(selected, list):
+                        raise ValueError("selected_ids 必须为数组。")
+                    state = repair_proj.apply_recommended(selected_ids=selected)
+                    self._send_json({"ok": True, **state})
+
+                elif path == "/api/repair/tolerance":
+                    body = self._read_json()
+                    state = repair_proj.set_tolerance(int(body.get("tolerance", 20)))
+                    self._send_json({"ok": True, **state})
+
+                elif path == "/api/repair/undo":
+                    body = self._read_json()
+                    action = str(body.get("action", "undo"))
+                    if action == "redo":
+                        state = repair_proj.redo()
+                    else:
+                        state = repair_proj.undo()
                     self._send_json({"ok": True, **state})
 
                 elif path == "/api/repair/reset":
@@ -408,7 +429,12 @@ def create_server(
                     if res.get("needs_deps"):
                         self._send_json({"ok": True, **res})
                     else:
-                        self._send_json({"ok": True, "needs_deps": False, **res["state"]})
+                        self._send_json({
+                            "ok": True,
+                            "needs_deps": False,
+                            "auto_disabled": res.get("auto_disabled", []),
+                            **res["state"],
+                        })
 
                 elif path == "/api/repair/build":
                     body = self._read_json()
@@ -420,7 +446,15 @@ def create_server(
                     text = str(body.get("text", "「你好，世界。」"))
                     direction = "horizontal" if body.get("direction") == "horizontal" else "vertical"
                     feats = body.get("features") if isinstance(body.get("features"), dict) else None
-                    prev = repair_proj.preview_text(text=text, direction=direction, features=feats)
+                    hl_id = body.get("highlight_item_id")
+                    solo_id = body.get("solo_item_id")
+                    prev = repair_proj.preview_text(
+                        text=text,
+                        direction=direction,
+                        features=feats,
+                        highlight_item_id=str(hl_id) if hl_id else None,
+                        solo_item_id=str(solo_id) if solo_id else None,
+                    )
                     self._send_json({"ok": True, **prev})
 
                 elif path == "/api/repair/recipe/import":

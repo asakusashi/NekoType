@@ -1054,6 +1054,7 @@
   }
 
   function showExportDoneModal(info, isBrowserDownload = false) {
+    document.getElementById("btn-open-in-stitch")?.classList.add("hidden");
     state.lastExportedPath = info.ttf_path || "";
     const sum = $("export-done-summary");
     const locLabel = info.ttf_path
@@ -1067,6 +1068,7 @@
     `;
     const revealBtn = $("btn-reveal-exported");
     revealBtn.classList.toggle("hidden", !state.lastExportedPath || isBrowserDownload);
+    revealBtn.dataset.path = state.lastExportedPath || "";
 
     // 默认按平台选中指引 Tab
     const isWin = navigator.userAgent.includes("Windows");
@@ -1186,9 +1188,14 @@
     $("btn-empty-sys").addEventListener("click", openSystemFontsModal);
     $("input-sysfont-q").addEventListener("input", (e) => refreshSystemFonts(e.target.value));
 
-    // 拖放文件转发回调暴露给共用壳层
+    // 拖放文件转发及对外联动钩子暴露给共用壳层
     window.NekoStitch = {
       openDroppedFile: uploadFontFile,
+      openFontByPath: async (fpath, displayName) => {
+        setStatus(`正在打开 ${displayName || fpath}……`);
+        const st = await postJson("/api/stitch/font/open", { path: fpath });
+        onFontLoaded(st);
+      },
     };
 
     // 自动保存恢复

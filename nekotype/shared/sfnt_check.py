@@ -136,17 +136,36 @@ def check_new_glyph_outline(font: TTFont, gname: str) -> list[str]:
     return errs
 
 
-def diff_fonts(orig_bytes: bytes, new_bytes: bytes) -> dict[str, Any]:
+def _parse_loca_offsets(loca_bytes: bytes, index_to_loc_format: int, num_glyphs: int) -> list[int] | None:
+    """按 head.indexToLocFormat 直接从 loca 原始字节解析偏移表，避免反编译整个 glyf 表。"""
+    need = num_glyphs + 1
+    if index_to_loc_format == 0:
+        if len(loca_bytes) < need * 2:
+            return None
+        return [v * 2 for (v,) in struct.iter_unpack(">H", loca_bytes[: need * 2])]
+    if index_to_loc_format == 1:
+        if len(loca_bytes) < need * 4:
+            return None
+        return [v for (v,) in struct.iter_unpack(">I", loca_bytes[: need * 4])]
+    return None
+
+
+def diff_fonts(
+    orig_bytes: bytes,
+    new_bytes: bytes,
+    orig_font: TTFont | None = None,
+    new_font: TTFont | None = None,
+) -> dict[str, Any]:
     """
-    对比原字体与新字体，生成结构化的「实际改动集合」：
+    对比原字体与新字体，生成结构化的「实际改动集合」（先比表字节，再按 GID 字节切片，按需解码）：
     - added_tables / removed_tables / changed_tables
-    - added_glyphs / modified_glyphs
-    - changed_hmtx_glyphs / changed_vmtx_glyphs / changed_tsb_glyphs / changed_vadv_glyphs
+    - added_glyphs / added_gids / modified_glyphs
+    - changed_hmtx / changed_vmtx / changed_tsb / changed_vadv
     - changed_hhea_fields / changed_vhea_fields / changed_os2_fields / changed_head_fields
-    - changed_cmap_cps / changed_ivs
+    - changed_cmap_cps / sfnt_checksum_ok
     """
-    orig = TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
-    new = TTFont(io.BytesIO(new_bytes), recalcTimestamp=False, recalcBBoxes=False)
+    orig = orig_font if orig_font is not None else TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
+    new = new_font if new_font is not None else TTFont(io.BytesIO(new_bytes), recalcTimestamp=False, recalcBBoxes=False)
 
     orig_tags = set(orig.keys()) - {"GlyphOrder"}
     new_tags = set(new.keys()) - {"GlyphOrder"}
@@ -155,58 +174,94 @@ def diff_fonts(orig_bytes: bytes, new_bytes: bytes) -> dict[str, Any]:
     common_tables = sorted(orig_tags & new_tags)
 
     changed_tables: list[str] = []
+    changed_set: set[str] = set()
     for tag in common_tables:
         if orig.getTableData(tag) != new.getTableData(tag):
             changed_tables.append(tag)
+            changed_set.add(tag)
 
     orig_order = list(orig.getGlyphOrder())
     new_order = list(new.getGlyphOrder())
-    orig_set = set(orig_order)
-    added_glyphs = [g for g in new_order if g not in orig_set]
+    orig_count = len(orig_order)
+    new_count = len(new_order)
+    added_gids = list(range(orig_count, new_count)) if new_count > orig_count else []
+    added_glyphs = [new_order[g] for g in added_gids]
 
+    # 1. 原轮廓对比（先比整表字节；有变化时对 TTF 按 loca 切片对比，只解码字节不同的字形）
     modified_glyphs: list[str] = []
-    if "glyf" in orig and "glyf" in new:
-        for gn in orig_order:
-            if gn not in new["glyf"] or glyph_signature(orig, gn) != glyph_signature(new, gn):
-                modified_glyphs.append(gn)
-    elif "CFF " in orig and "CFF " in new:
+    if "glyf" in orig and "glyf" in new and "glyf" in changed_set:
+        orig_glyf_bytes = orig.getTableData("glyf")
+        new_glyf_bytes = new.getTableData("glyf")
+        orig_loca = (
+            _parse_loca_offsets(orig.getTableData("loca"), int(orig["head"].indexToLocFormat), orig_count)
+            if "loca" in orig
+            else None
+        )
+        new_loca = (
+            _parse_loca_offsets(new.getTableData("loca"), int(new["head"].indexToLocFormat), new_count)
+            if "loca" in new
+            else None
+        )
+        for gid in range(orig_count):
+            o_gn = orig_order[gid]
+            n_gn = new_order[gid] if gid < new_count else None
+            if n_gn is None:
+                modified_glyphs.append(o_gn)
+                continue
+            if orig_loca is not None and new_loca is not None:
+                o_s, o_e = orig_loca[gid], orig_loca[gid + 1]
+                n_s, n_e = new_loca[gid], new_loca[gid + 1]
+                if orig_glyf_bytes[o_s:o_e] == new_glyf_bytes[n_s:n_e]:
+                    continue
+            if n_gn not in new["glyf"] or glyph_signature(orig, o_gn) != glyph_signature(new, n_gn):
+                modified_glyphs.append(o_gn)
+    elif "CFF " in orig and "CFF " in new and "CFF " in changed_set:
         ocs = orig["CFF "].cff.topDictIndex[0].CharStrings
         ncs = new["CFF "].cff.topDictIndex[0].CharStrings
-        for gn in orig_order:
-            if gn not in ncs:
-                modified_glyphs.append(gn)
+        for gid in range(orig_count):
+            o_gn = orig_order[gid]
+            n_gn = new_order[gid] if gid < new_count else None
+            if n_gn is None or n_gn not in ncs:
+                modified_glyphs.append(o_gn)
                 continue
-            ob = getattr(ocs[gn], "bytecode", None)
-            nb = getattr(ncs[gn], "bytecode", None)
+            ob = getattr(ocs[o_gn], "bytecode", None)
+            nb = getattr(ncs[n_gn], "bytecode", None)
             if ob is not None and nb is not None:
                 if ob != nb:
-                    modified_glyphs.append(gn)
-            elif ocs[gn].program != ncs[gn].program:
-                modified_glyphs.append(gn)
+                    modified_glyphs.append(o_gn)
+            elif ocs[o_gn].program != ncs[n_gn].program:
+                modified_glyphs.append(o_gn)
 
+    # 2. hmtx 对比（仅 hmtx 表有变化时执行，按 GID 对齐）
     changed_hmtx: list[str] = []
-    o_hmtx = orig["hmtx"].metrics
-    n_hmtx = new["hmtx"].metrics
-    for gn in orig_order:
-        if o_hmtx.get(gn) != n_hmtx.get(gn):
-            changed_hmtx.append(gn)
+    if "hmtx" in changed_set:
+        o_hmtx = orig["hmtx"].metrics
+        n_hmtx = new["hmtx"].metrics
+        for gid in range(orig_count):
+            o_gn = orig_order[gid]
+            n_gn = new_order[gid] if gid < new_count else None
+            if n_gn is None or o_hmtx.get(o_gn) != n_hmtx.get(n_gn):
+                changed_hmtx.append(o_gn)
 
+    # 3. vmtx 对比（仅 vmtx 表均有且有变化时执行，按 GID 对齐）
     changed_vmtx: list[str] = []
     changed_tsb: list[str] = []
     changed_vadv: list[str] = []
-    if "vmtx" in orig and "vmtx" in new:
+    if "vmtx" in orig and "vmtx" in new and "vmtx" in changed_set:
         o_vm = orig["vmtx"].metrics
         n_vm = new["vmtx"].metrics
-        for gn in orig_order:
-            ov = o_vm.get(gn)
-            nv = n_vm.get(gn)
+        for gid in range(orig_count):
+            o_gn = orig_order[gid]
+            n_gn = new_order[gid] if gid < new_count else None
+            ov = o_vm.get(o_gn)
+            nv = n_vm.get(n_gn) if n_gn is not None else None
             if ov != nv:
-                changed_vmtx.append(gn)
+                changed_vmtx.append(o_gn)
                 if ov and nv:
                     if ov[0] != nv[0]:
-                        changed_vadv.append(gn)
+                        changed_vadv.append(o_gn)
                     if ov[1] != nv[1]:
-                        changed_tsb.append(gn)
+                        changed_tsb.append(o_gn)
 
     def _normalize_field_val(val: Any) -> Any:
         if hasattr(val, "__dict__") and not isinstance(val, (bytes, bytearray, str, int, float, bool)):
@@ -214,7 +269,7 @@ def diff_fonts(orig_bytes: bytes, new_bytes: bytes) -> dict[str, Any]:
         return val
 
     def _diff_fields(tag: str) -> list[str]:
-        if tag not in changed_tables or tag not in orig or tag not in new:
+        if tag not in changed_set or tag not in orig or tag not in new:
             return []
         f1 = header_fields_except(orig[tag], {"tableTag"})
         f2 = header_fields_except(new[tag], {"tableTag"})
@@ -228,17 +283,20 @@ def diff_fonts(orig_bytes: bytes, new_bytes: bytes) -> dict[str, Any]:
     changed_os2_fields = _diff_fields("OS/2")
     changed_head_fields = _diff_fields("head")
 
-    o_cmap = orig.getBestCmap() or {}
-    n_cmap = new.getBestCmap() or {}
-    changed_cmap_cps = sorted(
-        cp for cp in (set(o_cmap) | set(n_cmap)) if o_cmap.get(cp) != n_cmap.get(cp)
-    )
+    changed_cmap_cps: list[int] = []
+    if "cmap" in changed_set or "cmap" in added_tables:
+        o_cmap = orig.getBestCmap() or {}
+        n_cmap = new.getBestCmap() or {}
+        changed_cmap_cps = sorted(
+            cp for cp in (set(o_cmap) | set(n_cmap)) if o_cmap.get(cp) != n_cmap.get(cp)
+        )
 
     return {
         "added_tables": added_tables,
         "removed_tables": removed_tables,
         "changed_tables": changed_tables,
         "added_glyphs": added_glyphs,
+        "added_gids": added_gids,
         "modified_glyphs": modified_glyphs,
         "changed_hmtx": changed_hmtx,
         "changed_vmtx": changed_vmtx,

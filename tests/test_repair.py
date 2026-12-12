@@ -47,8 +47,9 @@ def _build_repair_test_ttf(
     with_vmtx: bool = True,
     with_existing_gsub: bool = False,
     with_ja_name: bool = True,
+    post_format: float = 2.0,
 ) -> bytes:
-    """构造含丰富中文+日文+标点+空白字形的测试 TTF，专供修字台全流程核验。"""
+    """构造含丰富中文+日文+标点+空白字形的测试 TTF（支持 post 2.0 / 3.0）。"""
     base_bytes = get_demo_font_bytes()
     font = TTFont(io.BytesIO(base_bytes), recalcTimestamp=False, recalcBBoxes=False)
     upem = int(font["head"].unitsPerEm)
@@ -128,6 +129,11 @@ def _build_repair_test_ttf(
         if "vhea" in font:
             del font["vhea"]
 
+    if post_format == 3.0:
+        font["post"].formatType = 3.0
+        font["post"].extraNames = []
+        font["post"].mapping = {}
+
     out = io.BytesIO()
     font.save(out)
     return out.getvalue()
@@ -202,10 +208,11 @@ class TestRepairStudio(unittest.TestCase):
         self.assertTrue(cfg_map["lg.exclaim"]["enabled"])
         self.assertTrue(cfg_map["lg.slant_lig"]["enabled"])
 
-        # 关闭 lg.slant 应自动级联关闭 lg.slant_lig
+        # 关闭 lg.slant 应自动级联关闭 lg.slant_lig 并返回 auto_disabled 清单（U3）
         res_off = proj.set_item("lg.slant", {"enabled": False})
         cfg_map2 = {it["id"]: it["config"] for it in res_off["state"]["items"]}
         self.assertFalse(cfg_map2["lg.slant_lig"]["enabled"])
+        self.assertTrue(any(d["id"] == "lg.slant_lig" for d in res_off["auto_disabled"]))
 
     def test_all_non_destructive_and_destructive_items_with_verify(self) -> None:
         """逐组验证修字项实际生效并严格通过动态 Footprint 核验。"""
@@ -449,6 +456,63 @@ class TestRepairStudio(unittest.TestCase):
         self.assertIsNotNone(msg_both)
         self.assertIn("拼字台", msg_both or "")
         self.assertIn("修字台", msg_both or "")
+
+    def test_post_30_add_glyphs_and_o6_no_restore(self) -> None:
+        """B1 + O2 + O6: post 3.0 字体开启新增字形项不报 KeyError，且关闭表还原开关后仍通过真实核验。"""
+        orig = _build_repair_test_ttf(with_vmtx=True, post_format=3.0)
+        proj = RepairProject(background_verify_delay=0.0)
+        proj.restore_undeclared_tables = False
+        proj.load_font_bytes(orig, "post30.ttf")
+        for iid in ("pu.v_gen", "pu.kana", "lg.exclaim", "lg.wave", "vm.tsb"):
+            proj.set_item(iid, {"enabled": True}, auto_enable_deps=True)
+        exported, _fname, report = proj.export_font_bytes()
+        self.assertTrue(report["verify"]["passed"], msg=str(report["verify"]["errors"]))
+        self.assertGreater(report["counts"]["added_glyphs"], 0)
+        self.assertTrue(any("（" in x for x in report["added_glyph_names"]))
+
+    def test_undo_redo_solo_preview_and_recommended_plan(self) -> None:
+        """U4/U6/U10/U11 + P2/P3: 撤销重做、只看这一项、风格参数反馈、推荐清单及后台异步核验。"""
+        import time
+
+        orig = _build_repair_test_ttf(with_vmtx=True)
+        proj = RepairProject(background_verify_delay=0.05)
+        proj.load_font_bytes(orig, "ux.ttf")
+
+        plan = proj.get_recommended_plan()
+        self.assertGreater(len(plan), 0)
+        st_rec = proj.apply_recommended(selected_ids=[plan[0]["id"]])
+        self.assertTrue(st_rec["can_undo"])
+        self.assertEqual(
+            sum(1 for it in st_rec["items"] if it["config"]["enabled"]),
+            1,
+        )
+
+        # 等待后台异步完整核验跑完
+        for _ in range(40):
+            if proj.get_state()["verify_status"] == "passed":
+                break
+            time.sleep(0.03)
+        self.assertEqual(proj.get_state()["verify_status"], "passed")
+
+        # 撤销与重做
+        st_u = proj.undo()
+        self.assertFalse(st_u["any_enabled"])
+        self.assertTrue(st_u["can_redo"])
+        st_r = proj.redo()
+        self.assertTrue(st_r["any_enabled"])
+
+        # 风格切换返回 changed_params
+        st_prof = proj.set_profile("handwriting")
+        self.assertGreater(len(st_prof.get("changed_params", [])), 0)
+
+        # 高亮与只看这一项预览
+        prev = proj.preview_text(
+            "「你好！」",
+            direction="vertical",
+            highlight_item_id="lg.exclaim",
+            solo_item_id="lg.exclaim",
+        )
+        self.assertTrue(any(it["highlighted"] for it in prev["after"]["items"]))
 
 
 if __name__ == "__main__":

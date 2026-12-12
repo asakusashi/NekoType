@@ -6,18 +6,22 @@ from __future__ import annotations
 
 from nekotype.repair.base import RepairItem
 from nekotype.repair.items.gpos_items import GpVhalItem, GpVkrnItem, GpVpalItem
-from nekotype.repair.items.ligature_items import (
+from nekotype.repair.items.ligature_common import (
     ALL_EXCLAIM_COMBOS,
     DEFAULT_EXCLAIM_COMBOS,
     EXTRA_EXCLAIM_COMBOS,
     SLANT_ALL_EX_COMBOS,
     SLANT_MIXED_COMBOS,
+)
+from nekotype.repair.items.ligature_continuous import (
     LgDashItem,
     LgEllipsisItem,
+    LgWaveItem,
+)
+from nekotype.repair.items.ligature_exclaim import (
     LgExclaimItem,
     LgSlantItem,
     LgSlantLigItem,
-    LgWaveItem,
 )
 from nekotype.repair.items.naming_items import NmDropJaItem, NmRenameItem
 from nekotype.repair.items.punct_items import (

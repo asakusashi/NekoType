@@ -21,6 +21,7 @@ class NmRenameItem(RepairItem):
     what = "重写英文/中文家族名（加后缀、递增值版本号或自定义名）并更新 PS 名与 UniqueID"
     why = "防止修字版与原字体在系统中发生同名缓存冲突，清晰区分导出版本"
     risk = "低"
+    stage = "post_ot"
     defaults = {
         "standard": {
             "enabled": False,
@@ -87,6 +88,7 @@ class NmDropJaItem(RepairItem):
     what = "移除 name 表中 langID = 0x0411 的日语名称记录"
     why = "某些中文/日文系统字体冲突源自双语 name 表残留日语名称"
     risk = "低"
+    stage = "post_ot"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},

@@ -1,26 +1,42 @@
-/* 野猫修字台前端逻辑（与拼字台完全隔离，统一通过 /api/repair/* 与后端通信） */
+/* 野猫修字台前端逻辑（与拼字台完全隔离，统一通过 /api/repair/* 与后端通信）
+ * 已完成：
+ * - P9 局部 DOM 刷新（保持右侧控件滚动与输入焦点）
+ * - B3 简洁核验状态圆点（⏳ 核验中 / ✓ 已通过 / ✗ 有越界）与后台防抖轮询
+ * - U1 乐观更新开关与并发请求序号淘汰
+ * - U2 卡片内联依赖提示条
+ * - U3 级联关闭提示条 + 一键撤销；U4 撤销/重做与 ⌘Z/⌘⇧Z
+ * - U5 滑块本地即时微调显示，松手提交；数字框回车提交
+ * - U6 高亮受影响字符 + 「只看这一项」独立预览；U7 选中自动切换示例句
+ * - U8 左栏按 建议修 -> 可选 -> 无需修 排序，默认折叠无需修项
+ * - U9 底栏一行摘要，点击展开详细报告；U10 风格参数变化反馈 & 容差可调
+ * - U11 「采用推荐设置」先弹清单确认；U12 按 sha256 自动保存恢复
+ * - U13 导出成功后支持「在拼字台中打开此文件」；U14 键盘 ↑↓ / 空格 / ⌘E
+ */
 (() => {
   "use strict";
 
   const $ = (id) => document.getElementById(id);
+  const AUTOSAVE_PREFIX = "nekotype_repair_autosave_v1:";
 
   const state = {
     appState: null,
     selectedId: null,
+    detailRenderedId: null,
     direction: "vertical",
     previewText: "「你好，世界。」他说：真的吗？",
+    customTextLocked: false,
+    soloMode: false,
     previewFeatures: {
-      vert: true,
-      liga: true,
-      dlig: true,
-      salt: false,
-      ss01: false,
-      vpal: true,
-      vhal: true,
-      vkrn: true,
+      vert: true, liga: true, dlig: true, salt: false, ss01: false,
+      vpal: true, vhal: true, vkrn: true,
     },
     gridSelectedChar: "。",
-    pendingDeps: null,
+    inlineDeps: null,       // { itemId, patch, missingTitles }
+    expandedNoNeedGroups: new Set(),
+    pendingItems: new Set(), // U1 正在等待后端返回的项 ID
+    reqSeq: 0,
+    verifyPollTimer: null,
+    pendingAutosave: null,
     isDesktop: Boolean(window.pywebview?.api),
     lastExportPath: "",
   };
@@ -70,6 +86,76 @@
     }));
   }
 
+  // ===== U12 按字体哈希自动保存 =====
+  function saveAutosave(st) {
+    if (!st?.loaded || !st.font_info?.sha256) return;
+    const key = AUTOSAVE_PREFIX + st.font_info.sha256;
+    if (!st.any_enabled) {
+      try { localStorage.removeItem(key); } catch {}
+      return;
+    }
+    const itemsMap = {};
+    (st.items || []).forEach((it) => { itemsMap[it.id] = it.config; });
+    const payload = {
+      schema: "nekotype.repair.v1",
+      profile: st.profile,
+      tolerance: st.tolerance,
+      items: itemsMap,
+      saved_at: Date.now(),
+    };
+    try { localStorage.setItem(key, JSON.stringify(payload)); } catch {}
+  }
+
+  function checkAutosave(st) {
+    const banner = $("rep-autosave-banner");
+    if (!st?.loaded || !st.font_info?.sha256 || st.any_enabled) {
+      banner.classList.add("hidden");
+      state.pendingAutosave = null;
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(AUTOSAVE_PREFIX + st.font_info.sha256);
+      if (!raw) {
+        banner.classList.add("hidden");
+        return;
+      }
+      const parsed = JSON.parse(raw);
+      const cnt = Object.values(parsed.items || {}).filter((x) => x?.enabled).length;
+      if (cnt > 0) {
+        state.pendingAutosave = raw;
+        $("rep-autosave-text").textContent = `检测到上次在「${st.file_name}」保存的 ${cnt} 项修字配置，是否恢复？`;
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+    } catch {
+      banner.classList.add("hidden");
+    }
+  }
+
+  // ===== B3 后台完整核验轻量轮询 =====
+  function scheduleVerifyPoll(st) {
+    if (state.verifyPollTimer) {
+      clearTimeout(state.verifyPollTimer);
+      state.verifyPollTimer = null;
+    }
+    if (!st?.loaded) return;
+    if (st.verify_status === "pending" || st.verify_status === "running") {
+      state.verifyPollTimer = setTimeout(async () => {
+        try {
+          const latest = await api("/api/repair/state");
+          if (!state.appState || latest.version >= state.appState.version) {
+            state.appState = latest;
+            renderHeaderPills();
+            renderBottomReport();
+            scheduleVerifyPoll(latest);
+          }
+        } catch {}
+      }, 500);
+    }
+  }
+
+  // ===== 载入字体 =====
   async function openFontPicker() {
     if (window.pywebview?.api?.repair_pick_font) {
       state.isDesktop = true;
@@ -79,8 +165,7 @@
         setStatus(res.error || "打开字体失败", true);
         return;
       }
-      onStateUpdated(res);
-      setStatus(`已载入「${res.file_name}」并完成体检`);
+      onFontLoaded(res);
       return;
     }
     $("rep-file-font").click();
@@ -96,8 +181,7 @@
         headers: { "X-Filename": encodeURIComponent(file.name) },
         body: buf,
       });
-      onStateUpdated(st);
-      setStatus(`已载入「${st.file_name}」· 所有修改项默认关闭`);
+      onFontLoaded(st);
     } catch (err) {
       setStatus(err.message, true);
     }
@@ -107,47 +191,75 @@
     try {
       setStatus(`正在读取并体检 ${displayName || path}……`);
       const st = await postJson("/api/repair/font/open", { path });
-      onStateUpdated(st);
-      setStatus(`已载入「${st.file_name}」· 所有修改项默认关闭`);
+      onFontLoaded(st);
     } catch (err) {
       setStatus(err.message, true);
     }
   }
 
-  function onStateUpdated(st) {
-    state.appState = st;
-    if (st?.loaded) {
-      if (!state.selectedId && st.items?.length) {
-        state.selectedId = st.items[0].id;
-      }
-      if (st.presets?.length && !state.previewText) {
-        state.previewText = st.presets[0].text;
-      }
-    }
-    renderAll();
-    notifyTabDirty();
-    if (st?.loaded) refreshPreview();
+  function onFontLoaded(st) {
+    state.selectedId = st?.items?.[0]?.id || null;
+    state.detailRenderedId = null;
+    state.customTextLocked = false;
+    state.inlineDeps = null;
+    state.expandedNoNeedGroups.clear();
+    $("rep-style-changed-msg").classList.add("hidden");
+    $("rep-cascade-banner").classList.add("hidden");
+    onStateUpdated(st, { rebuildDetail: true, refreshPrev: true });
+    checkAutosave(st);
+    setStatus(`已载入「${st.file_name}」（耗时 ${st.last_build_ms || 0} ms）· 所有修改项默认关闭`);
   }
 
-  function renderAll() {
-    const st = state.appState;
+  // P9 局部刷新协调器：只更新变化区域，避免打断右栏输入焦点与滚动
+  function onStateUpdated(st, opts = {}) {
+    state.appState = st;
     const loaded = Boolean(st && st.loaded);
     $("rep-empty-view").classList.toggle("hidden", loaded);
     $("rep-workspace-view").classList.toggle("hidden", !loaded);
     $("rep-btn-import-recipe").disabled = !loaded;
     $("rep-btn-export-recipe").disabled = !loaded;
     $("rep-btn-export-font").disabled = !loaded;
+    $("rep-btn-undo").disabled = !loaded || !st.can_undo;
+    $("rep-btn-redo").disabled = !loaded || !st.can_redo;
 
-    const pillBox = $("rep-font-pills");
     if (!loaded) {
-      pillBox.innerHTML = '<span class="pill pill-muted">修字台尚未打开字体</span>';
+      renderHeaderPills();
       $("rep-report-strip").innerHTML = '<span class="muted-small">打开字体后显示改动对比与核验状态</span>';
       return;
     }
 
+    if (!state.selectedId && st.items?.length) {
+      state.selectedId = st.items[0].id;
+    }
+    const tolInp = $("rep-tolerance-input");
+    if (tolInp && document.activeElement !== tolInp) {
+      tolInp.value = String(st.tolerance ?? 20);
+    }
+
+    renderHeaderPills();
+    renderLeftColumn();
+    if (opts.rebuildDetail || state.detailRenderedId !== state.selectedId) {
+      renderRightDetail();
+    } else {
+      syncRightDetailMetaOnly();
+    }
+    renderPresetsBar();
+    renderBottomReport();
+    notifyTabDirty();
+    saveAutosave(st);
+    scheduleVerifyPoll(st);
+    if (opts.refreshPrev !== false) refreshPreview();
+  }
+
+  function renderHeaderPills() {
+    const st = state.appState;
+    const pillBox = $("rep-font-pills");
+    if (!st?.loaded) {
+      pillBox.innerHTML = '<span class="pill pill-muted">修字台尚未打开字体</span>';
+      return;
+    }
     const fi = st.font_info || {};
-    const isOtf = fi.font_format === "otf";
-    const fmt = isOtf ? "OTF (CFF)" : "TTF (glyf)";
+    const fmt = fi.font_format === "otf" ? "OTF (CFF)" : "TTF (glyf)";
     const enabledCount = (st.items || []).filter((it) => it.config?.enabled).length;
     pillBox.innerHTML = `
       <span class="pill"><strong>${escapeHtml(fi.family || st.file_name)}</strong> · ${escapeHtml(fi.subfamily || "Regular")}</span>
@@ -156,11 +268,12 @@
       <span class="pill ${enabledCount > 0 ? "pill-ok" : "pill-muted"}">已开启 ${enabledCount} / ${(st.items || []).length} 项</span>
       ${st.has_unsaved_changes ? '<span class="pill pill-dirty">● 有未导出修改</span>' : ""}
     `;
+  }
 
-    renderLeftColumn();
-    renderRightDetail();
-    renderPresetsBar();
-    renderBottomReport();
+  function _itemPriority(it) {
+    if (it.finding?.need_fix || it.config?.enabled) return 0; // 建议修 / 已启用
+    if (it.finding?.already_exists && !it.finding?.need_fix) return 2; // 无需修
+    return 1; // 可选
   }
 
   function renderLeftColumn() {
@@ -168,11 +281,9 @@
     const sty = st.style_info || {};
     const prof = st.profile || "standard";
 
-    const badge = $("rep-style-badge");
     const recLabel = sty.recommended === "handwriting" ? "手写 / 个性体" : "标准印刷体";
-    badge.textContent = `体检倾向：${recLabel}`;
+    $("rep-style-badge").textContent = `推荐：${recLabel}`;
     $("rep-style-reason").textContent = sty.reason || "暂无风格识别说明";
-
     $("rep-prof-standard").classList.toggle("active", prof === "standard");
     $("rep-prof-handwriting").classList.toggle("active", prof === "handwriting");
 
@@ -185,90 +296,204 @@
       byGroup.get(it.group).push(it);
     }
 
-    for (const [grp, items] of byGroup.entries()) {
-      if (!items.length) continue;
-      const onCnt = items.filter((x) => x.config?.enabled).length;
+    for (const [grp, rawItems] of byGroup.entries()) {
+      if (!rawItems.length) continue;
+      // U8: 建议修 -> 可选 -> 无需修 排序
+      const items = [...rawItems].sort((a, b) => _itemPriority(a) - _itemPriority(b));
+      const noNeedItems = items.filter((x) => _itemPriority(x) === 2);
+      const visibleItems = state.expandedNoNeedGroups.has(grp)
+        ? items
+        : items.filter((x) => _itemPriority(x) !== 2);
+
+      const onCnt = rawItems.filter((x) => x.config?.enabled).length;
       const details = document.createElement("details");
       details.className = "rep-group";
       details.open = true;
 
       const summary = document.createElement("summary");
       summary.className = "rep-group-summary";
-      summary.innerHTML = `<span>${escapeHtml(grp)}</span><span class="muted-small">${onCnt}/${items.length} 启用</span>`;
+      summary.innerHTML = `<span>${escapeHtml(grp)}</span><span class="muted-small">${onCnt}/${rawItems.length} 启用</span>`;
       details.appendChild(summary);
 
       const box = document.createElement("div");
       box.className = "rep-group-items";
-      items.forEach((item) => {
-        const row = document.createElement("div");
-        row.className = "rep-item-row" + (item.id === state.selectedId ? " selected" : "");
-        const fd = item.finding || {};
-        let badgeHtml = "";
-        if (item.modifies_original_outlines) {
-          badgeHtml += '<span class="rep-badge-warn">改原轮廓</span>';
-        }
-        if (fd.need_fix) {
-          badgeHtml += '<span class="rep-badge-need">建议开启</span>';
-        } else if (fd.already_exists) {
-          badgeHtml += '<span class="rep-badge-exist">已有/免改</span>';
-        }
-        const depsHtml = item.requires?.length
-          ? `<span class="rep-badge-exist">依赖 ${item.requires.length} 项</span>`
-          : "";
 
-        row.innerHTML = `
-          <div class="rep-item-main">
-            <div class="rep-item-title-line">
-              <span>${escapeHtml(item.title)}</span>
-              ${badgeHtml}
-              ${depsHtml}
-            </div>
-            <div class="rep-item-sub">${escapeHtml(fd.summary || item.what)}</div>
-          </div>
-          <input class="rep-switch" type="checkbox" ${item.config?.enabled ? "checked" : ""} title="开关此修改项" />
-        `;
-
-        row.addEventListener("click", (e) => {
-          if (e.target.classList.contains("rep-switch")) return;
-          state.selectedId = item.id;
-          renderLeftColumn();
-          renderRightDetail();
-        });
-
-        const sw = row.querySelector(".rep-switch");
-        sw.addEventListener("change", async () => {
-          await toggleOrPatchItem(item.id, { enabled: sw.checked });
-        });
-
-        box.appendChild(row);
+      visibleItems.forEach((item) => {
+        box.appendChild(_buildItemNode(item));
       });
+
+      if (noNeedItems.length > 0) {
+        const foldBtn = document.createElement("div");
+        foldBtn.className = "rep-no-need-toggle";
+        const isExp = state.expandedNoNeedGroups.has(grp);
+        foldBtn.textContent = isExp
+          ? `收起无需处理的 ${noNeedItems.length} 项 ▲`
+          : `另有 ${noNeedItems.length} 项字体已具备/无需处理（点击展开）▼`;
+        foldBtn.addEventListener("click", () => {
+          if (state.expandedNoNeedGroups.has(grp)) state.expandedNoNeedGroups.delete(grp);
+          else state.expandedNoNeedGroups.add(grp);
+          renderLeftColumn();
+        });
+        box.appendChild(foldBtn);
+      }
 
       details.appendChild(box);
       wrap.appendChild(details);
     }
   }
 
-  async function toggleOrPatchItem(itemId, patch, autoEnableDeps = false) {
+  function _buildItemNode(item) {
+    const itemWrap = document.createElement("div");
+    itemWrap.className = "rep-item-wrap";
+
+    const row = document.createElement("div");
+    row.className = "rep-item-row" + (item.id === state.selectedId ? " selected" : "");
+    row.dataset.itemId = item.id;
+    const fd = item.finding || {};
+    let badgeHtml = "";
+    if (item.modifies_original_outlines) badgeHtml += '<span class="rep-badge-warn">改原轮廓</span>';
+    if (fd.need_fix) badgeHtml += '<span class="rep-badge-need">建议开启</span>';
+    else if (fd.already_exists) badgeHtml += '<span class="rep-badge-exist">已有/免改</span>';
+
+    const depsHtml = item.requires?.length
+      ? `<span class="rep-badge-exist">依赖 ${item.requires.length} 项</span>` : "";
+    const spinning = state.pendingItems.has(item.id)
+      ? '<span class="rep-card-spinner" title="正在后台更新…"></span>' : "";
+
+    row.innerHTML = `
+      <div class="rep-item-main">
+        <div class="rep-item-title-line">
+          <span>${escapeHtml(item.title)}</span>
+          ${badgeHtml}${depsHtml}
+        </div>
+        <div class="rep-item-sub">${escapeHtml(fd.summary || item.what)}</div>
+      </div>
+      <div class="rep-switch-wrap">
+        ${spinning}
+        <input class="rep-switch" type="checkbox" ${item.config?.enabled ? "checked" : ""} title="开关此修改项" />
+      </div>
+    `;
+
+    row.addEventListener("click", (e) => {
+      if (e.target.classList.contains("rep-switch")) return;
+      selectItem(item.id);
+    });
+
+    const sw = row.querySelector(".rep-switch");
+    sw.addEventListener("change", async () => {
+      await toggleOrPatchItem(item.id, { enabled: sw.checked });
+    });
+    itemWrap.appendChild(row);
+
+    // U2 卡片内联依赖提示条（不弹打断模态框）
+    if (state.inlineDeps && state.inlineDeps.itemId === item.id) {
+      const bar = document.createElement("div");
+      bar.className = "rep-inline-deps";
+      bar.innerHTML = `
+        <span>需要先开启：<strong>${escapeHtml((state.inlineDeps.missingTitles || []).join("、"))}</strong></span>
+        <span style="display:flex;gap:5px;">
+          <button class="btn btn-primary btn-sm rep-dep-yes">一起开启</button>
+          <button class="btn btn-ghost btn-sm rep-dep-no">取消</button>
+        </span>
+      `;
+      bar.querySelector(".rep-dep-yes").addEventListener("click", async () => {
+        const pend = state.inlineDeps;
+        state.inlineDeps = null;
+        if (pend) await toggleOrPatchItem(pend.itemId, pend.patch, true);
+      });
+      bar.querySelector(".rep-dep-no").addEventListener("click", () => {
+        state.inlineDeps = null;
+        renderLeftColumn();
+      });
+      itemWrap.appendChild(bar);
+    }
+
+    return itemWrap;
+  }
+
+  function selectItem(itemId) {
+    state.selectedId = itemId;
+    const item = (state.appState?.items || []).find((x) => x.id === itemId);
+    // U7: 切换选中项时自动切至最能体现本项效果的示例句（未手工输入锁定时）
+    if (item && item.sample_text && !state.customTextLocked) {
+      state.previewText = item.sample_text;
+      const inp = $("rep-custom-text");
+      if (inp) inp.value = item.sample_text;
+    }
+    renderLeftColumn();
+    renderRightDetail();
+    renderPresetsBar();
+    refreshPreview();
+  }
+
+  async function toggleOrPatchItem(itemId, patch, autoEnableDeps = false, opts = {}) {
+    const seq = ++state.reqSeq;
+    const targetItem = (state.appState?.items || []).find((x) => x.id === itemId);
+    const prevCfg = targetItem ? JSON.parse(JSON.stringify(targetItem.config || {})) : null;
+
+    // U1 乐观更新：开关立即可见反馈，同时标记加载圈
+    if (targetItem) {
+      Object.assign(targetItem.config, patch);
+    }
+    state.pendingItems.add(itemId);
+    state.inlineDeps = null;
+    renderLeftColumn();
+    renderHeaderPills();
+
     try {
-      setStatus("正在应用修改并重新自检…");
       const res = await postJson("/api/repair/item", {
         item_id: itemId,
         patch,
         auto_enable_deps: autoEnableDeps,
       });
+      state.pendingItems.delete(itemId);
+
+      // P3 过期请求丢弃
+      if (seq !== state.reqSeq) return;
+
       if (res.needs_deps) {
-        state.pendingDeps = { itemId, patch, missingTitles: res.missing_titles || res.missing_deps };
-        $("rep-deps-msg").innerHTML = `开启此项需要前置依赖项：<strong>${escapeHtml((res.missing_titles || []).join("、"))}</strong>。是否一起开启？`;
-        $("rep-modal-deps").classList.remove("hidden");
-        renderLeftColumn(); // 还原 checkbox 直到用户确认
-        setStatus("等待确认依赖项…");
+        if (targetItem && prevCfg) targetItem.config = prevCfg;
+        state.inlineDeps = {
+          itemId,
+          patch,
+          missingTitles: res.missing_titles || res.missing_deps,
+        };
+        renderLeftColumn();
+        renderHeaderPills();
+        setStatus(`开启「${targetItem?.title || itemId}」需要先开启依赖项`);
         return;
       }
-      onStateUpdated(res);
-      setStatus("已更新修改项并刷新改动核验");
+
+      // U3: 若级联关闭了其他项，弹出可撤销横幅提示
+      const autoDis = res.auto_disabled || [];
+      if (autoDis.length > 0) {
+        $("rep-cascade-text").textContent = `关闭「${targetItem?.title || itemId}」同时关闭了依赖它的：${autoDis.map((x) => x.title).join("、")}`;
+        $("rep-cascade-banner").classList.remove("hidden");
+      } else {
+        $("rep-cascade-banner").classList.add("hidden");
+      }
+
+      onStateUpdated(res, {
+        rebuildDetail: Boolean(opts.rebuildDetail),
+        refreshPrev: true,
+      });
+      setStatus(`已更新（快速耗时 ${res.last_build_ms || 0} ms）`);
     } catch (err) {
-      setStatus(err.message, true);
-      renderLeftColumn();
+      state.pendingItems.delete(itemId);
+      if (seq === state.reqSeq) {
+        if (targetItem && prevCfg) targetItem.config = prevCfg;
+        renderLeftColumn();
+        setStatus(err.message, true);
+      }
+    }
+  }
+
+  function syncRightDetailMetaOnly() {
+    const item = (state.appState?.items || []).find((x) => x.id === state.selectedId);
+    if (!item) return;
+    const fdEl = $("rep-detail-finding");
+    if (fdEl) {
+      fdEl.innerHTML = `<strong>体检结果：</strong>${escapeHtml(item.finding?.summary || "-")}`;
     }
   }
 
@@ -277,10 +502,12 @@
     const item = (st.items || []).find((x) => x.id === state.selectedId) || st.items?.[0];
     const box = $("rep-detail-panel");
     if (!item) {
+      state.detailRenderedId = null;
       box.innerHTML = '<div class="muted-empty">点击左侧任意修改项查看详情与参数</div>';
       return;
     }
 
+    state.detailRenderedId = item.id;
     const cfg = item.config || {};
     const fd = item.finding || {};
     const riskCls = item.modifies_original_outlines ? "rep-badge-warn" : "pill-muted";
@@ -293,18 +520,18 @@
         </div>
         <div class="rep-detail-block"><strong>做什么：</strong>${escapeHtml(item.what)}</div>
         <div class="rep-detail-block"><strong>为什么：</strong>${escapeHtml(item.why)}</div>
-        <div class="rep-detail-block"><strong>体检结果：</strong>${escapeHtml(fd.summary || "-")}</div>
+        <div id="rep-detail-finding" class="rep-detail-block"><strong>体检结果：</strong>${escapeHtml(fd.summary || "-")}</div>
         <div id="rep-item-params" class="rep-param-group"></div>
       </div>
     `;
 
-    const paramBox = $("rep-item-params");
-    renderItemParams(item, cfg, paramBox);
+    renderItemParams(item, cfg, $("rep-item-params"));
   }
 
   function renderItemParams(item, cfg, host) {
     const id = item.id;
-    const applyPatch = (patch) => toggleOrPatchItem(id, patch, true);
+    const applyPatch = (patch, rebuildDetail = false) =>
+      toggleOrPatchItem(id, patch, true, { rebuildDetail });
 
     if (id === "vm.tsb") {
       host.innerHTML = `
@@ -334,7 +561,11 @@
           <input id="rep-p-linegap" class="num-input" type="number" min="0" max="500" step="10" value="${Number(cfg.target ?? 0)}" />
         </div>
       `;
-      $("rep-p-linegap").addEventListener("change", (e) => applyPatch({ target: Number(e.target.value) || 0 }));
+      const inp = $("rep-p-linegap");
+      inp.addEventListener("change", (e) => applyPatch({ target: Number(e.target.value) || 0 }));
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); applyPatch({ target: Number(inp.value) || 0 }); }
+      });
       return;
     }
 
@@ -360,12 +591,14 @@
         <div class="slider-row">
           <label class="slider-label">紧排强度</label>
           <input id="rep-p-vkrn-str" type="range" min="0.1" max="1" step="0.05" value="${val}" />
-          <span class="muted-small">${val.toFixed(2)}</span>
+          <span class="muted-small" id="rep-p-vkrn-val">${val.toFixed(2)}</span>
         </div>
         <div class="muted-small">按组合类型开关：</div>
         <div id="rep-p-vkrn-groups" style="display:flex;flex-direction:column;gap:4px;"></div>
       `;
-      $("rep-p-vkrn-str").addEventListener("change", (e) => applyPatch({ strength: Number(e.target.value) }));
+      const sl = $("rep-p-vkrn-str");
+      sl.addEventListener("input", () => { $("rep-p-vkrn-val").textContent = Number(sl.value).toFixed(2); });
+      sl.addEventListener("change", () => applyPatch({ strength: Number(sl.value) }));
       const gb = $("rep-p-vkrn-groups");
       Object.entries(VKRN_GROUP_LABELS).forEach(([k, label]) => {
         const chk = document.createElement("label");
@@ -389,12 +622,14 @@
         <div class="slider-row">
           <label class="slider-label">偏离容差</label>
           <input id="rep-p-htol" type="range" min="0" max="120" step="5" value="${tol}" />
-          <span class="muted-small">${tol}u</span>
+          <span class="muted-small" id="rep-p-htol-val">${tol}u</span>
         </div>
         <div class="muted-small">逐字参与校正开关（不勾选则保持原字位置不动）：</div>
         <div id="rep-p-hchars" class="rep-punct-chars-list"></div>
       `;
-      $("rep-p-htol").addEventListener("change", (e) => applyPatch({ tolerance: Number(e.target.value) }));
+      const sl = $("rep-p-htol");
+      sl.addEventListener("input", () => { $("rep-p-htol-val").textContent = `${sl.value}u`; });
+      sl.addEventListener("change", () => applyPatch({ tolerance: Number(sl.value) }));
       const list = $("rep-p-hchars");
       const allPunct = (affected.length ? affected : (state.appState.punct_chars || []));
       allPunct.forEach((ch) => {
@@ -426,9 +661,7 @@
       const ov = cfg.h_overrides || {};
       const puncts = state.appState.punct_chars || ["。", "、", "，", "．", "「", "」", "『", "』", "（", "）", "：", "；", "！", "？"];
       const slotLabels = state.appState.slot_labels || {
-        tl: "左上", tc: "正上", tr: "右上",
-        ml: "正左", mc: "正中", mr: "正右",
-        bl: "左下", bc: "正下", br: "右下",
+        tl: "左上", tc: "正上", tr: "右上", ml: "正左", mc: "正中", mr: "正右", bl: "左下", bc: "正下", br: "右下",
       };
       if (!puncts.includes(state.gridSelectedChar)) state.gridSelectedChar = puncts[0] || "。";
       const curSlot = ov[state.gridSelectedChar] || "";
@@ -458,7 +691,7 @@
         b.textContent = slotLabels[s] || s;
         b.addEventListener("click", () => {
           const next = { ...ov, [state.gridSelectedChar]: s };
-          applyPatch({ h_overrides: next });
+          applyPatch({ h_overrides: next }, true);
         });
         g9.appendChild(b);
       });
@@ -466,7 +699,7 @@
       $("rep-p-grid-clear").addEventListener("click", () => {
         const next = { ...ov };
         delete next[state.gridSelectedChar];
-        applyPatch({ h_overrides: next });
+        applyPatch({ h_overrides: next }, true);
       });
       return;
     }
@@ -482,13 +715,15 @@
         <div class="slider-row">
           <label class="slider-label">手写随机抖动</label>
           <input id="rep-p-lgjit" type="range" min="0" max="0.6" step="0.02" value="${Number(cfg.jitter ?? 0)}" />
-          <span class="muted-small">${Number(cfg.jitter ?? 0).toFixed(2)}</span>
+          <span class="muted-small" id="rep-p-lgjit-val">${Number(cfg.jitter ?? 0).toFixed(2)}</span>
         </div>
         <div class="muted-small">15 组连字组合（可单独勾选）：</div>
         <div id="rep-p-combos" class="rep-combo-grid"></div>
       `;
       $("rep-p-lgcomp").addEventListener("change", (e) => applyPatch({ compensate_stroke: e.target.checked }));
-      $("rep-p-lgjit").addEventListener("change", (e) => applyPatch({ jitter: Number(e.target.value) }));
+      const jSl = $("rep-p-lgjit");
+      jSl.addEventListener("input", () => { $("rep-p-lgjit-val").textContent = Number(jSl.value).toFixed(2); });
+      jSl.addEventListener("change", () => applyPatch({ jitter: Number(jSl.value) }));
       const cb = $("rep-p-combos");
       allCombos.forEach((combo) => {
         const chip = document.createElement("label");
@@ -511,10 +746,12 @@
         <div class="slider-row">
           <label class="slider-label">旋转倾角</label>
           <input id="rep-p-slantdeg" type="range" min="4" max="24" step="1" value="${deg}" />
-          <span class="muted-small">${deg}°</span>
+          <span class="muted-small" id="rep-p-slantdeg-val">${deg}°</span>
         </div>
       `;
-      $("rep-p-slantdeg").addEventListener("change", (e) => applyPatch({ slant_deg: Number(e.target.value) }));
+      const sl = $("rep-p-slantdeg");
+      sl.addEventListener("input", () => { $("rep-p-slantdeg-val").textContent = `${sl.value}°`; });
+      sl.addEventListener("change", () => applyPatch({ slant_deg: Number(sl.value) }));
       return;
     }
 
@@ -526,7 +763,7 @@
           <option value="major">原名 + 递增主版本号 (+0.1)</option>
           <option value="custom">使用自定义字体族名</option>
         </select>
-        <input id="rep-p-customfam" class="search-input" type="text" placeholder="自定义家族名（选自定义或留空自动）" value="${escapeHtml(cfg.custom_family || "")}" />
+        <input id="rep-p-customfam" class="search-input" type="text" placeholder="自定义家族名（回车应用）" value="${escapeHtml(cfg.custom_family || "")}" />
         <label class="check-inline">
           <input id="rep-p-dropja" type="checkbox" ${cfg.drop_ja !== false ? "checked" : ""} />
           <span>同时清理日语 nameID（0x0411）</span>
@@ -538,7 +775,11 @@
       `;
       $("rep-p-bump").value = cfg.bump_mode || "minor";
       $("rep-p-bump").addEventListener("change", (e) => applyPatch({ bump_mode: e.target.value }));
-      $("rep-p-customfam").addEventListener("change", (e) => applyPatch({ custom_family: e.target.value.trim() }));
+      const famInp = $("rep-p-customfam");
+      famInp.addEventListener("change", () => applyPatch({ custom_family: famInp.value.trim() }));
+      famInp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); applyPatch({ custom_family: famInp.value.trim() }); }
+      });
       $("rep-p-dropja").addEventListener("change", (e) => applyPatch({ drop_ja: e.target.checked }));
       $("rep-p-credit").addEventListener("change", (e) => applyPatch({ include_credit: e.target.checked }));
     }
@@ -553,6 +794,7 @@
       b.className = "btn btn-secondary btn-sm" + (state.previewText === p.text ? " active" : "");
       b.textContent = p.label;
       b.addEventListener("click", () => {
+        state.customTextLocked = false;
         state.previewText = p.text;
         $("rep-custom-text").value = p.text;
         renderPresetsBar();
@@ -572,9 +814,11 @@
         text: state.previewText,
         direction: state.direction,
         features: state.previewFeatures,
+        highlight_item_id: state.selectedId,
+        solo_item_id: state.soloMode ? state.selectedId : null,
       });
-      renderSvgPane($("rep-svg-before"), data.before, "原字体");
-      renderSvgPane($("rep-svg-after"), data.after, "修整后");
+      renderSvgPane($("rep-svg-before"), data.before);
+      renderSvgPane($("rep-svg-after"), data.after);
     } catch (err) {
       setStatus(err.message, true);
       const errHtml = `<div class="muted-empty">预览加载失败：${escapeHtml(err.message)}</div>`;
@@ -583,7 +827,7 @@
     }
   }
 
-  function renderSvgPane(container, layout, label) {
+  function renderSvgPane(container, layout) {
     if (!layout || !layout.items) {
       container.classList.remove("is-horiz");
       container.innerHTML = '<div class="muted-empty">暂无预览</div>';
@@ -599,19 +843,20 @@
       const vbY = -(vertOrigin + pad);
       const vbW = Math.max(upem, layout.width) + pad * 2;
       const vbH = upem + pad * 2;
-      const cellPx = 42;
-      const scale = cellPx / upem;
+      const scale = 42 / upem;
       const svgW = Math.max(64, Math.round(vbW * scale));
       const svgH = Math.max(54, Math.round(vbH * scale));
       const parts = layout.items.map((it) => {
-        const hi = it.is_new || (it.features && it.features.length > 0);
-        const stroke = hi ? "#2e7d32" : "#dfd5c3";
-        const fill = hi ? "#144d19" : "#1f1c18";
+        const isNewOrFeat = it.is_new || (it.features && it.features.length > 0);
+        const isHl = Boolean(it.highlighted);
+        const stroke = isHl ? "#d97706" : (isNewOrFeat ? "#2e7d32" : "#dfd5c3");
+        const sw = isHl ? 18 : (isNewOrFeat ? 12 : 6);
+        const fill = isNewOrFeat ? "#144d19" : (isHl ? "#92400e" : "#1f1c18");
+        const boxFill = isHl ? "rgba(217, 119, 6, 0.08)" : "none";
         const fallback = (!it.d && it.char && it.char.trim())
-          ? `<text x="${it.ox + it.box_w * 0.5}" y="${-vertOrigin + upem * 0.62}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>`
-          : "";
+          ? `<text x="${it.ox + it.box_w * 0.5}" y="${-vertOrigin + upem * 0.62}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>` : "";
         return `
-          <rect x="${it.ox}" y="${-vertOrigin}" width="${it.box_w}" height="${upem}" fill="none" stroke="${stroke}" stroke-dasharray="${hi ? "none" : "18 14"}" stroke-width="${hi ? 12 : 6}" />
+          <rect x="${it.ox}" y="${-vertOrigin}" width="${it.box_w}" height="${upem}" fill="${boxFill}" stroke="${stroke}" stroke-dasharray="${(isHl || isNewOrFeat) ? "none" : "18 14"}" stroke-width="${sw}" />
           ${fallback}
           <g transform="translate(${it.ox}, 0) scale(1, -1)">
             <path d="${escapeHtml(it.d || "")}" fill="${fill}" />
@@ -622,26 +867,26 @@
       return;
     }
 
-    // 竖排模式
     container.classList.remove("is-horiz");
     const vbX = -pad;
     const vbY = -pad;
     const vbW = Math.max(upem, layout.width) + pad * 2;
     const vbH = Math.max(upem, layout.height) + pad * 2;
-    const cellPx = 46;
-    const scale = cellPx / upem;
+    const scale = 46 / upem;
     const svgW = Math.max(56, Math.round(vbW * scale));
     const svgH = Math.max(64, Math.round(vbH * scale));
     const parts = layout.items.map((it) => {
-      const hi = it.is_new || (it.features && it.features.length > 0);
-      const stroke = hi ? "#2e7d32" : "#dfd5c3";
-      const fill = hi ? "#144d19" : "#1f1c18";
+      const isNewOrFeat = it.is_new || (it.features && it.features.length > 0);
+      const isHl = Boolean(it.highlighted);
+      const stroke = isHl ? "#d97706" : (isNewOrFeat ? "#2e7d32" : "#dfd5c3");
+      const sw = isHl ? 18 : (isNewOrFeat ? 12 : 6);
+      const fill = isNewOrFeat ? "#144d19" : (isHl ? "#92400e" : "#1f1c18");
+      const boxFill = isHl ? "rgba(217, 119, 6, 0.08)" : "none";
       const originY = it.oy + vertOrigin - (it.yp || 0);
       const fallback = (!it.d && it.char && it.char.trim())
-        ? `<text x="${it.box_w * 0.5}" y="${it.oy + it.adv * 0.66}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>`
-        : "";
+        ? `<text x="${it.box_w * 0.5}" y="${it.oy + it.adv * 0.66}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>` : "";
       return `
-        <rect x="0" y="${it.oy}" width="${it.box_w}" height="${it.adv}" fill="none" stroke="${stroke}" stroke-dasharray="${hi ? "none" : "18 14"}" stroke-width="${hi ? 12 : 6}" />
+        <rect x="0" y="${it.oy}" width="${it.box_w}" height="${it.adv}" fill="${boxFill}" stroke="${stroke}" stroke-dasharray="${(isHl || isNewOrFeat) ? "none" : "18 14"}" stroke-width="${sw}" />
         ${fallback}
         <g transform="translate(${it.ox}, ${originY}) scale(1, -1)">
           <path d="${escapeHtml(it.d || "")}" fill="${fill}" />
@@ -651,33 +896,50 @@
     container.innerHTML = `<svg width="${svgW}" height="${svgH}" style="width:${svgW}px;height:${svgH}px;flex:0 0 auto;" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">${parts}</svg>`;
   }
 
+  // U9 & B3: 底栏一行简洁摘要 + 核验圆点 + 一键展开详细报告
   function renderBottomReport() {
-    const rep = state.appState?.report;
+    const st = state.appState;
+    const rep = st?.report;
     const strip = $("rep-report-strip");
     if (!rep) {
       strip.innerHTML = '<span class="muted-small">暂无对比报告</span>';
       return;
     }
-    const v = rep.verify || {};
+    const vStatus = st.verify_status || rep.verify?.status || (rep.verify?.passed ? "passed" : "failed");
     const c = rep.counts || {};
-    const tbls = rep.tables || {};
-    const changedTbl = [...(tbls.added || []), ...(tbls.changed || [])].join(" / ") || "无";
-    const untouchedCnt = (tbls.untouched || []).length;
+    const enabledCount = (st.items || []).filter((it) => it.config?.enabled).length;
+
+    let dotHtml = "";
+    if (vStatus === "pending" || vStatus === "running") {
+      dotHtml = '<span class="rep-verify-dot pending">⏳ 核验中</span>';
+    } else if (vStatus === "passed") {
+      const ms = st.last_verify_ms ? ` (${st.last_verify_ms}ms)` : "";
+      dotHtml = `<span class="rep-verify-dot passed">✓ 已通过${ms}</span>`;
+    } else {
+      dotHtml = '<span class="rep-verify-dot failed">✗ 有越界</span>';
+    }
 
     strip.innerHTML = `
-      <span class="pill ${v.passed ? "pill-ok" : "pill-danger"}">${v.passed ? "✓ 范围核验通过" : "✗ 核验越界"}</span>
-      <span class="muted-small">改动表：<strong>${escapeHtml(changedTbl)}</strong> · 原封不动表：<strong>${untouchedCnt} 张</strong></span>
-      <span class="muted-small">新增字形 ${c.added_glyphs || 0} · 改原轮廓 ${c.modified_glyphs || 0} · tsb ${c.changed_tsb || 0}</span>
+      ${dotHtml}
+      <span>已开 <strong>${enabledCount}</strong> 项 · 新增 <strong>${c.added_glyphs || 0}</strong> 字形 · 修改 <strong>${c.modified_glyphs || 0}</strong> 个原字形</span>
       <button id="rep-btn-show-report" class="btn btn-ghost btn-sm">查看详细报告</button>
     `;
     $("rep-btn-show-report").addEventListener("click", openReportModal);
 
     const exportBtn = $("rep-btn-export-font");
-    exportBtn.disabled = !v.passed;
-    exportBtn.title = v.passed ? "改动范围核验通过，可以安全导出" : (v.errors?.[0] || "核验未通过");
+    exportBtn.disabled = vStatus === "failed";
+    exportBtn.title = vStatus === "failed" ? (rep.verify?.errors?.[0] || "核验未通过") : "导出前将确认完整核验通过";
   }
 
-  function openReportModal() {
+  async function openReportModal() {
+    if (state.appState?.verify_status === "pending" || state.appState?.verify_status === "running") {
+      try {
+        setStatus("正在完成完整改动范围核验…");
+        await postJson("/api/repair/build", {});
+        const latest = await api("/api/repair/state");
+        onStateUpdated(latest, { refreshPrev: false });
+      } catch {}
+    }
     const rep = state.appState?.report;
     if (!rep) return;
     const v = rep.verify || {};
@@ -685,8 +947,9 @@
     const body = $("rep-report-modal-body");
 
     const errsHtml = (v.errors && v.errors.length)
-      ? `<div class="export-error-box">${v.errors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("")}</div>`
-      : "";
+      ? `<div class="export-error-box">${v.errors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join("")}</div>` : "";
+    const addedLabels = (rep.added_glyph_names && rep.added_glyph_names.length)
+      ? `<div class="muted-small" style="margin-top:4px;">新增字形用途：${escapeHtml(rep.added_glyph_names.slice(0, 12).join("、"))}${rep.added_glyph_names.length > 12 ? "…" : ""}</div>` : "";
 
     const groupsHtml = (rep.groups || []).map((g) => `
       <div class="rep-report-group-card">
@@ -705,6 +968,7 @@
         <strong>核验结论：</strong>${escapeHtml(v.summary || "")}（SFNT 校验和：${v.sfnt_checksum_ok ? "通过 ✓" : "异常 ✗"}）<br/>
         <strong>新增/改动表：</strong>${escapeHtml([...(tbls.added || []), ...(tbls.changed || [])].join(", ") || "无")}<br/>
         <strong>原封不动表：</strong>${escapeHtml((tbls.untouched || []).join(", ") || "无")}
+        ${addedLabels}
       </div>
       ${errsHtml}
       <div class="rep-report-groups">${groupsHtml}</div>
@@ -712,11 +976,42 @@
     $("rep-modal-report").classList.remove("hidden");
   }
 
+  // U11 推荐设置先弹逐项确认清单
+  async function openRecommendedModal() {
+    try {
+      const data = await api("/api/repair/recommended-plan");
+      const plan = data.plan || [];
+      const body = $("rep-rec-modal-body");
+      if (!plan.length) {
+        body.innerHTML = '<div class="muted-empty">当前字体无需开启额外推荐修复项 ✓</div>';
+        $("rep-btn-rec-confirm").disabled = true;
+      } else {
+        $("rep-btn-rec-confirm").disabled = false;
+        body.innerHTML = "";
+        plan.forEach((it) => {
+          const row = document.createElement("label");
+          row.className = "rep-rec-row";
+          row.innerHTML = `
+            <input type="checkbox" data-rec-id="${escapeHtml(it.id)}" ${it.selected ? "checked" : ""} />
+            <div>
+              <div><strong>${escapeHtml(it.title)}</strong> <small class="muted-small">（${escapeHtml(it.group)} · 风险：${escapeHtml(it.risk)}）</small></div>
+              <div class="muted-small">${escapeHtml(it.reason)}</div>
+            </div>
+          `;
+          body.appendChild(row);
+        });
+      }
+      $("rep-modal-recommend").classList.remove("hidden");
+    } catch (err) {
+      setStatus(err.message, true);
+    }
+  }
+
   async function doExportFont() {
     try {
+      setStatus("正在执行导出前完整范围核验…");
       if (window.pywebview?.api?.repair_save_font) {
         state.isDesktop = true;
-        setStatus("请在保存框中选择导出路径…");
         const res = await window.pywebview.api.repair_save_font(true);
         if (res.cancelled) {
           setStatus("你取消了保存，修改仍保留在当前工程中");
@@ -725,7 +1020,7 @@
         if (!res.ok) throw new Error(res.error || "导出失败");
         state.lastExportPath = res.font_path;
         const latest = await api("/api/repair/state");
-        onStateUpdated(latest);
+        onStateUpdated(latest, { refreshPrev: false });
         showExportSuccess(res.font_path, res.recipe_path, false);
         setStatus(`✓ 已导出修整字体：${res.font_path}`);
         return;
@@ -734,10 +1029,7 @@
       const resp = await fetch("/api/repair/export?kind=font");
       if (!resp.ok) {
         let msg = `导出失败 (${resp.status})`;
-        try {
-          const j = await resp.json();
-          if (j.error) msg = j.error;
-        } catch {}
+        try { const j = await resp.json(); if (j.error) msg = j.error; } catch {}
         throw new Error(msg);
       }
       const blob = await resp.blob();
@@ -753,7 +1045,7 @@
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
       const latest = await api("/api/repair/state");
-      onStateUpdated(latest);
+      onStateUpdated(latest, { refreshPrev: false });
       showExportSuccess(dlName, "", true);
       setStatus(`✓ 已下载修整字体：${dlName}`);
     } catch (err) {
@@ -775,6 +1067,13 @@
       revBtn.classList.toggle("hidden", !canRev);
       revBtn.dataset.path = fontPathOrName || "";
     }
+    // U13: 修字完成后可直接一键跳转到拼字台打开此导出文件（遵循先修后拼推荐顺序）
+    const stitchJumpBtn = $("btn-open-in-stitch");
+    if (stitchJumpBtn) {
+      const canJump = Boolean(!isBrowser && fontPathOrName && window.NekoStitch?.openFontByPath);
+      stitchJumpBtn.classList.toggle("hidden", !canJump);
+      stitchJumpBtn.dataset.path = fontPathOrName || "";
+    }
     $("modal-export-done").classList.remove("hidden");
   }
 
@@ -787,48 +1086,111 @@
       e.target.value = "";
     });
 
-    const loadDemo = async () => {
+    $("rep-btn-empty-demo").addEventListener("click", async () => {
       try {
         setStatus("正在载入内置示例字体并体检…");
         const st = await postJson("/api/repair/font/open", { demo: true });
-        onStateUpdated(st);
-        setStatus("已载入内置演示字体（默认全部关闭）");
+        onFontLoaded(st);
       } catch (err) {
         setStatus(err.message, true);
       }
-    };
-    $("rep-btn-empty-demo").addEventListener("click", loadDemo);
+    });
 
-    const openSys = () => {
-      if (window.NekoShellOpenSysFonts) window.NekoShellOpenSysFonts("repair");
-    };
+    const openSys = () => { if (window.NekoShellOpenSysFonts) window.NekoShellOpenSysFonts("repair"); };
     $("rep-btn-sys-fonts").addEventListener("click", openSys);
     $("rep-btn-empty-sys").addEventListener("click", openSys);
 
-    $("rep-prof-standard").addEventListener("click", async () => {
-      const st = await postJson("/api/repair/profile", { profile: "standard" });
-      onStateUpdated(st);
-      setStatus("已切换参数推荐：标准字体（已开启项开关不受影响）");
+    // U4 撤销/重做
+    $("rep-btn-undo").addEventListener("click", async () => {
+      const st = await postJson("/api/repair/undo", { action: "undo" });
+      onStateUpdated(st, { rebuildDetail: true });
+      setStatus("已撤销上一步修字操作");
     });
-    $("rep-prof-handwriting").addEventListener("click", async () => {
-      const st = await postJson("/api/repair/profile", { profile: "handwriting" });
-      onStateUpdated(st);
-      setStatus("已切换参数推荐：手写字体（已开启项开关不受影响）");
+    $("rep-btn-redo").addEventListener("click", async () => {
+      const st = await postJson("/api/repair/undo", { action: "redo" });
+      onStateUpdated(st, { rebuildDetail: true });
+      setStatus("已重做修字操作");
     });
 
-    $("rep-btn-apply-rec").addEventListener("click", async () => {
-      const st = await postJson("/api/repair/apply-recommended", {});
+    // U3 级联关闭提示栏撤销
+    $("rep-btn-cascade-undo").addEventListener("click", async () => {
+      $("rep-cascade-banner").classList.add("hidden");
+      const st = await postJson("/api/repair/undo", { action: "undo" });
+      onStateUpdated(st, { rebuildDetail: true });
+      setStatus("已撤销关闭操作");
+    });
+    $("rep-btn-cascade-close").addEventListener("click", () => {
+      $("rep-cascade-banner").classList.add("hidden");
+    });
+
+    // U12 自动保存恢复
+    $("rep-btn-restore-autosave").addEventListener("click", async () => {
+      if (!state.pendingAutosave) return;
+      try {
+        const st = await postJson("/api/repair/recipe/import", { recipe_json: state.pendingAutosave });
+        state.pendingAutosave = null;
+        $("rep-autosave-banner").classList.add("hidden");
+        onStateUpdated(st, { rebuildDetail: true });
+        setStatus("已恢复上次自动保存的修字配置");
+      } catch (err) {
+        setStatus(err.message, true);
+      }
+    });
+    $("rep-btn-dismiss-autosave").addEventListener("click", () => {
+      state.pendingAutosave = null;
+      $("rep-autosave-banner").classList.add("hidden");
+    });
+
+    // U10 切换风格模板并展示参数差异
+    const switchProfile = async (prof) => {
+      const st = await postJson("/api/repair/profile", { profile: prof });
+      onStateUpdated(st, { rebuildDetail: true });
+      const chg = st.changed_params || [];
+      const msgBox = $("rep-style-changed-msg");
+      if (chg.length > 0) {
+        const labels = chg.slice(0, 4).map((x) => `${x.title}.${x.key}→${JSON.stringify(x.new)}`).join("，");
+        msgBox.textContent = `已切换为「${prof === "handwriting" ? "手写" : "标准"}」推荐参数，调整了 ${chg.length} 项：${labels}${chg.length > 4 ? "…" : ""}（你的开关状态未重置）`;
+        msgBox.classList.remove("hidden");
+      } else {
+        msgBox.classList.add("hidden");
+      }
+    };
+    $("rep-prof-standard").addEventListener("click", () => switchProfile("standard"));
+    $("rep-prof-handwriting").addEventListener("click", () => switchProfile("handwriting"));
+
+    // O5 全局偏离容差回车提交
+    const tolInp = $("rep-tolerance-input");
+    const submitTol = async () => {
+      if (!state.appState?.loaded) return;
+      const st = await postJson("/api/repair/tolerance", { tolerance: Number(tolInp.value) || 0 });
       onStateUpdated(st);
-      setStatus("已根据字体体检结果与风格开启安全推荐项");
+      setStatus(`全局偏离容差已设为 ${st.tolerance}u`);
+    };
+    tolInp.addEventListener("change", submitTol);
+    tolInp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitTol(); } });
+
+    // U11 先弹窗确认推荐列表，再应用
+    $("rep-btn-apply-rec").addEventListener("click", openRecommendedModal);
+    $("rep-btn-rec-confirm").addEventListener("click", async () => {
+      const checked = Array.from(document.querySelectorAll("#rep-rec-modal-body input[type='checkbox']:checked"))
+        .map((el) => el.dataset.recId);
+      $("rep-modal-recommend").classList.add("hidden");
+      const st = await postJson("/api/repair/apply-recommended", { selected_ids: checked });
+      onStateUpdated(st, { rebuildDetail: true });
+      setStatus(`已开启已确认的 ${checked.length} 个推荐项`);
     });
 
     $("rep-btn-reset-all").addEventListener("click", async () => {
       const st = await postJson("/api/repair/reset", {});
-      onStateUpdated(st);
+      onStateUpdated(st, { rebuildDetail: true });
       setStatus("已恢复全部修改项为默认关闭（与原字体逐字节一致）");
     });
 
     // 预览控制
+    $("rep-chk-solo").addEventListener("change", (e) => {
+      state.soloMode = e.target.checked;
+      refreshPreview();
+    });
     $("rep-dir-vert").addEventListener("click", () => {
       state.direction = "vertical";
       $("rep-dir-vert").classList.add("active");
@@ -842,6 +1204,7 @@
       refreshPreview();
     });
     $("rep-btn-preview-apply").addEventListener("click", () => {
+      state.customTextLocked = true;
       state.previewText = $("rep-custom-text").value || "「你好，世界。」";
       renderPresetsBar();
       refreshPreview();
@@ -849,6 +1212,7 @@
     $("rep-custom-text").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
+        state.customTextLocked = true;
         state.previewText = $("rep-custom-text").value || "「你好，世界。」";
         renderPresetsBar();
         refreshPreview();
@@ -859,54 +1223,35 @@
       chk.addEventListener("change", () => {
         const tag = chk.dataset.feat;
         state.previewFeatures[tag] = chk.checked;
-        if (tag === "salt") {
-          state.previewFeatures.ss01 = chk.checked;
-        }
+        if (tag === "salt") state.previewFeatures.ss01 = chk.checked;
         refreshPreview();
       });
     });
 
-    // 依赖弹窗
-    $("rep-btn-deps-confirm").addEventListener("click", async () => {
-      $("rep-modal-deps").classList.add("hidden");
-      const pend = state.pendingDeps;
-      state.pendingDeps = null;
-      if (pend) await toggleOrPatchItem(pend.itemId, pend.patch, true);
-    });
-    $("rep-btn-deps-cancel").addEventListener("click", () => {
-      $("rep-modal-deps").classList.add("hidden");
-      state.pendingDeps = null;
-    });
-
-    // 配方导入导出 & 字体导出
+    // 配方与导出
     $("rep-btn-import-recipe").addEventListener("click", async () => {
       if (window.pywebview?.api?.repair_pick_recipe) {
         const res = await window.pywebview.api.repair_pick_recipe();
         if (!res.cancelled && res.ok) {
-          onStateUpdated(res);
+          onStateUpdated(res, { rebuildDetail: true });
           setStatus(`已导入修字台配方：${res.path}`);
-        } else if (!res.cancelled && res.error) {
-          setStatus(res.error, true);
-        }
+        } else if (!res.cancelled && res.error) setStatus(res.error, true);
         return;
       }
       $("rep-file-recipe").click();
     });
-
     $("rep-file-recipe").addEventListener("change", async (e) => {
       const f = e.target.files?.[0];
       e.target.value = "";
       if (!f) return;
       try {
-        const txt = await f.text();
-        const st = await postJson("/api/repair/recipe/import", { recipe_json: txt });
-        onStateUpdated(st);
+        const st = await postJson("/api/repair/recipe/import", { recipe_json: await f.text() });
+        onStateUpdated(st, { rebuildDetail: true });
         setStatus(`已导入配方：${f.name}`);
       } catch (err) {
         setStatus(err.message, true);
       }
     });
-
     $("rep-btn-export-recipe").addEventListener("click", async () => {
       if (window.pywebview?.api?.repair_save_recipe) {
         const res = await window.pywebview.api.repair_save_recipe();
@@ -917,8 +1262,59 @@
       a.href = "/api/repair/export?kind=recipe";
       a.click();
     });
-
     $("rep-btn-export-font").addEventListener("click", doExportFont);
+
+    // U13 导出弹窗 -> 在拼字台中打开此文件
+    $("btn-open-in-stitch")?.addEventListener("click", async () => {
+      const p = $("btn-open-in-stitch").dataset.path;
+      $("modal-export-done").classList.add("hidden");
+      if (p && window.NekoShellSwitchTab && window.NekoStitch?.openFontByPath) {
+        window.NekoShellSwitchTab("stitch");
+        await window.NekoStitch.openFontByPath(p, p.split(/[\\/]/).pop());
+      }
+    });
+
+    // U14 键盘快捷键：↑↓ 切换修改项，空格开关，⌘Z/⌘⇧Z 撤销/重做，⌘E 导出
+    window.addEventListener("keydown", async (e) => {
+      if (window.__NEKO_ACTIVE_TAB !== "repair" || !state.appState?.loaded) return;
+      const tag = document.activeElement?.tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        const act = e.shiftKey ? "redo" : "undo";
+        if ((act === "undo" && state.appState.can_undo) || (act === "redo" && state.appState.can_redo)) {
+          const st = await postJson("/api/repair/undo", { action: act });
+          onStateUpdated(st, { rebuildDetail: true });
+          setStatus(act === "undo" ? "已撤销" : "已重做");
+        }
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        if (!$("rep-btn-export-font").disabled) doExportFont();
+        return;
+      }
+      if (inInput) return;
+
+      const visibleOrder = Array.from(document.querySelectorAll("#rep-groups-container .rep-item-row"))
+        .map((el) => el.dataset.itemId)
+        .filter(Boolean);
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && visibleOrder.length) {
+        e.preventDefault();
+        const curIdx = visibleOrder.indexOf(state.selectedId);
+        const nextIdx = e.key === "ArrowDown"
+          ? Math.min(visibleOrder.length - 1, curIdx + 1)
+          : Math.max(0, curIdx - 1);
+        selectItem(visibleOrder[nextIdx]);
+        return;
+      }
+      if (e.key === " " && state.selectedId) {
+        e.preventDefault();
+        const cur = (state.appState.items || []).find((x) => x.id === state.selectedId);
+        if (cur) await toggleOrPatchItem(cur.id, { enabled: !cur.config?.enabled });
+      }
+    });
 
     window.NekoRepair = {
       openDroppedFile: uploadFontFile,
@@ -930,7 +1326,7 @@
     bindEvents();
     try {
       const st = await api("/api/repair/state");
-      onStateUpdated(st);
+      if (st.loaded) onFontLoaded(st);
     } catch {}
   }
 

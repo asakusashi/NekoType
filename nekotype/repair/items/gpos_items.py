@@ -35,6 +35,7 @@ class GpVpalItem(RepairItem):
     what = "在 GPOS 新增 vpal，按汉字和假名的上下留白适当收紧竖排行间距（保留 ≥5.5% 呼吸间隙）"
     why = "手写字体高矮起伏大，直接按整格排版会显得竖排松散"
     risk = "低"
+    sample_text = "春风吹过大小高低错落文字"
     defaults = {
         "standard": {"enabled": False, "strength": 0.0},
         "handwriting": {"enabled": False, "strength": 0.25},
@@ -110,6 +111,7 @@ class GpVhalItem(RepairItem):
     why = "日漫竖排中句读和括号通常占半格，不缩减留白会导致标点间距过大"
     risk = "低"
     requires = ("pu.v_wire", "pu.v_gen")
+    sample_text = "「你好，世界。」"
     defaults = {
         "standard": {"enabled": False, "strength": 0.70},
         "handwriting": {"enabled": False, "strength": 0.55},
@@ -184,6 +186,7 @@ class GpVkrnItem(RepairItem):
     why = "漫画对白常见「」。」「！」」「」「」等组合，紧排后气泡更紧凑自然"
     risk = "低"
     requires = ("gp.vhal",)
+    sample_text = "「」。」「！」『』"
     defaults = {
         "standard": {
             "enabled": False,

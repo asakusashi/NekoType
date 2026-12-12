@@ -104,6 +104,7 @@ class PuHPosItem(RepairItem):
     why = "部分字体句号、逗号、括号居中或偏上，导致横排标点位置不符合中文/日式阅读习惯"
     risk = "高（改原字形）"
     modifies_original_outlines = True
+    sample_text = "「你好，世界。」"
     defaults = {
         "standard": {"enabled": False, "tolerance": 20, "chars": {}},
         "handwriting": {"enabled": False, "tolerance": 80, "chars": {}},
@@ -187,6 +188,7 @@ class PuVWireItem(RepairItem):
     what = "把字体里已有却未挂进 GSUB vert/vrt2 的竖排标点字形接上（排除中式偏右 FE13..FE16）"
     why = "不少字体自带竖排括号或全角呈现形但 GSUB vert 漏接，导致竖排软件仍用横排方向"
     risk = "低"
+    sample_text = "「你好」（世界）……"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -245,6 +247,7 @@ class PuVGenItem(RepairItem):
     what = "用横排标点刚体旋转 90° 或平移生成缺失的竖排字形并挂入 vert/vrt2"
     why = "缺少竖排括号、破折号、波浪号时竖排阅读方向与位置错乱；手写规则保持原笔触不缩放"
     risk = "低"
+    sample_text = "「你好」（世界）——……！"
     defaults = {
         "standard": {"enabled": False, "chars": {}},
         "handwriting": {"enabled": False, "chars": {}},
@@ -326,6 +329,7 @@ class PuVGenItem(RepairItem):
             actual_gn = write_glyph_path(font, new_gn, p, donor_glyph_name=bg)
             ctx.vert_map[bg] = actual_gn
             ctx.added_glyphs.append(actual_gn)
+            ctx.added_glyph_meta.append({"glyph": actual_gn, "label": f"U+{cp:04X}「{ch}」", "purpose": "缺失竖排标点"})
             generated.append(ch)
         ctx.item_notes[self.id] = {"generated": generated}
 
@@ -343,6 +347,7 @@ class PuQuoteItem(RepairItem):
     what = "竖排时将 “ ” ‘ ’ 通过 vert 替换为日漫常用的 〝 〟（U+301D / U+301F）"
     why = "西式弯引号在竖排中方向生硬，日漫嵌字习惯替换为双撇引号 〝 〟"
     risk = "低"
+    sample_text = "“真的吗？”‘是的。’"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -400,6 +405,7 @@ class PuKanaItem(RepairItem):
     what = "为 ぁぃぅぇぉっゃゅょゎ 等小假名生成向右上微偏的竖排形并接入 vert"
     why = "日文竖排中小促音/拗音假名需靠右上方对齐，避免与前字中心线脱节"
     risk = "低"
+    sample_text = "ちょっと待って！"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -448,6 +454,7 @@ class PuKanaItem(RepairItem):
             actual = write_glyph_path(font, new_gn, shifted, donor_glyph_name=bg)
             ctx.vert_map[bg] = actual
             ctx.added_glyphs.append(actual)
+            ctx.added_glyph_meta.append({"glyph": actual, "label": f"U+{ord(ch):04X}「{ch}」", "purpose": "小假名竖排"})
             gen.append(ch)
         ctx.item_notes[self.id] = {"generated": gen}
 
@@ -465,6 +472,7 @@ class PuColonItem(RepairItem):
     what = "竖排时把全角冒号「：」与分号「；」顺时针旋转 90° 居中"
     why = "日式竖排规范通常保持 ：； 正立居中（默认关闭），仅部分中式/特殊排版需要旋转"
     risk = "低"
+    sample_text = "注意：时间；地点。"
     defaults = {
         "standard": {"enabled": False},
         "handwriting": {"enabled": False},
@@ -506,6 +514,7 @@ class PuColonItem(RepairItem):
             actual = write_glyph_path(font, new_gn, p, donor_glyph_name=bg)
             ctx.vert_map[bg] = actual
             ctx.added_glyphs.append(actual)
+            ctx.added_glyph_meta.append({"glyph": actual, "label": f"U+{ord(ch):04X}「{ch}」", "purpose": "：；竖排旋转"})
             gen.append(ch)
         ctx.item_notes[self.id] = {"generated": gen}
 
@@ -524,6 +533,7 @@ class PuGridItem(RepairItem):
     why = "个别个性字体的标点需要手工微调到指定角落或正中"
     risk = "高（改原字形）"
     modifies_original_outlines = True
+    sample_text = "「你好，世界。」"
     defaults = {
         "standard": {"enabled": False, "h_overrides": {}},
         "handwriting": {"enabled": False, "h_overrides": {}},

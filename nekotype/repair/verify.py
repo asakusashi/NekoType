@@ -25,13 +25,15 @@ def verify_repair_footprint(
     cfg_map: dict[str, dict[str, Any]],
     new_font: TTFont,
     ctx: RepairContext,
+    orig_font: TTFont | None = None,
 ) -> dict[str, Any]:
     """
-    基于只读原字体构建前后实测对比，动态核验所有改动是否严格落在声明 Footprint 内。
-    注意：必须在原字体副本（而非已经 apply 过的 new_font）上计算各 item 的 footprint 声明，
-    或预先收集静态边界再合并检查。此处以 orig_bytes 解析只读 TTFont 来计算各启用项声明的 Footprint。
+    基于只读原字体与保存后实际字节，动态核验所有改动是否严格落在声明 Footprint 内。
+    B1 修复：始终使用从 new_bytes 重新读回的 parsed_new_font，并按 GID 索引（added_gids）检查新增字形，
+    彻底避免 post 3.0 格式保存重开后字形名变成 glyphNNNNN 导致 KeyError。
     """
-    orig_font = TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
+    ro_orig = orig_font if orig_font is not None else TTFont(io.BytesIO(orig_bytes), recalcTimestamp=False, recalcBBoxes=False)
+    parsed_new = TTFont(io.BytesIO(new_bytes), recalcTimestamp=False, recalcBBoxes=False)
 
     # 先注入九宫格覆盖表，以便 pu.h_pos.footprint() 精确排除已覆盖标点
     pu_grid_cfg = cfg_map.get("pu.grid", {})
@@ -43,10 +45,10 @@ def verify_repair_footprint(
     merged = Footprint()
     for item in enabled_items:
         cfg = cfg_map.get(item.id, {})
-        fp = item.footprint(orig_font, cfg, ctx)
+        fp = item.footprint(ro_orig, cfg, ctx)
         merged.merge(fp)
 
-    diff = diff_fonts(orig_bytes, new_bytes)
+    diff = diff_fonts(orig_bytes, new_bytes, orig_font=ro_orig, new_font=parsed_new)
     errors: list[str] = []
 
     if not enabled_items:
@@ -71,10 +73,10 @@ def verify_repair_footprint(
     # 3. 改动的已有表必须落在 declared tables | may_add_tables | PASSIVE_TABLES 内
     allowed_tables = set(merged.tables) | set(merged.may_add_tables) | set(PASSIVE_TABLES)
     if merged.allow_new_glyphs:
-        allowed_tables |= {"hdmx", "LTSH", "VORG"} & (set(orig_font.keys()) | set(new_font.keys()))
-        if "hmtx" in merged.tables and "hhea" in new_font:
+        allowed_tables |= {"hdmx", "LTSH", "VORG"} & (set(ro_orig.keys()) | set(parsed_new.keys()))
+        if "hmtx" in merged.tables and "hhea" in parsed_new:
             allowed_tables.add("hhea")
-        if "vmtx" in merged.tables and "vhea" in new_font:
+        if "vmtx" in merged.tables and "vhea" in parsed_new:
             allowed_tables.add("vhea")
     extra_changed_tables = sorted(set(diff["changed_tables"]) - allowed_tables)
     if extra_changed_tables:
@@ -136,14 +138,17 @@ def verify_repair_footprint(
     if diff["changed_cmap_cps"]:
         errors.append(f"修字台禁止修改 cmap（检测到 {len(diff['changed_cmap_cps'])} 个码位变化）")
 
-    # 9. 新增字形声明与轮廓方向/宽度校验
-    if diff["added_glyphs"]:
+    # 9. 新增字形声明与轮廓方向/宽度校验（按 GID 从 parsed_new 读取，兼容 post 3.0）
+    added_gids = diff.get("added_gids") or []
+    if diff["added_glyphs"] or added_gids:
         if not merged.allow_new_glyphs:
             errors.append(f"当前启用项未声明新增字形，却新增了 {len(diff['added_glyphs'])} 个字形")
         else:
-            for gn in diff["added_glyphs"]:
-                outline_errs = check_new_glyph_outline(new_font, gn)
-                errors.extend(outline_errs)
+            parsed_order = parsed_new.getGlyphOrder()
+            for gid in added_gids:
+                if 0 <= gid < len(parsed_order):
+                    outline_errs = check_new_glyph_outline(parsed_new, parsed_order[gid])
+                    errors.extend(outline_errs)
 
     # 10. SFNT 校验和检查
     if not diff.get("sfnt_checksum_ok", False):
