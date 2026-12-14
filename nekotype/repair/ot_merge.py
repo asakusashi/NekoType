@@ -92,6 +92,30 @@ def read_single_subst_map(font: TTFont, feature_tag: str = "vert") -> dict[str, 
     return mapping
 
 
+def get_effective_vert_variants(
+    font: TTFont,
+    ctx_vert_map: dict[str, str] | None = None,
+) -> dict[str, list[str]]:
+    """
+    合并原字体既有的 vert / vrt2 替换映射与本次修字流水线新建的 ctx_vert_map，
+    返回 {原横排字形名: [去重后的竖排变体字形名列表]}。
+    """
+    merged: dict[str, list[str]] = {}
+    sources = (
+        read_single_subst_map(font, "vert"),
+        read_single_subst_map(font, "vrt2"),
+        ctx_vert_map or {},
+    )
+    for src in sources:
+        for base_g, vert_g in src.items():
+            if not vert_g or vert_g == base_g:
+                continue
+            bucket = merged.setdefault(base_g, [])
+            if vert_g not in bucket:
+                bucket.append(vert_g)
+    return merged
+
+
 def read_ligature_map(font: TTFont, feature_tag: str = "dlig") -> dict[tuple[str, ...], str]:
     ligs: dict[tuple[str, ...], str] = {}
     if "GSUB" not in font:
@@ -290,6 +314,7 @@ def apply_gsub_incremental(
     fallback_vert_map: dict[str, str] | None = None,
     slant_map: dict[str, str] | None = None,
     dlig_map: dict[tuple[str, ...], str] | None = None,
+    dlig_also_liga_map: dict[tuple[str, ...], str] | None = None,
 ) -> dict[str, int]:
     """
     严格按设计稿第六节的 Lookup 顺序增量写入 GSUB（绝不删除原有 Lookup）：
@@ -297,10 +322,10 @@ def apply_gsub_incremental(
       2. 波浪连字（同时挂入 liga 和 dlig）
       3. 兜底竖排替换（vert / vrt2）
       4. salt + ss01 斜感叹号替代
-      5. ！？ 与斜叹号连字（dlig，索引一定大于第 4 步）
+      5. ！？ 与斜叹号/长线连字（dlig，可选同时挂入 liga；索引一定大于第 4 步）
       6. aalt 追加候选（合并斜感叹号与 vert 候选）
     """
-    has_any = any([vert_map, wave_liga_map, fallback_vert_map, slant_map, dlig_map])
+    has_any = any([vert_map, wave_liga_map, fallback_vert_map, slant_map, dlig_also_liga_map, dlig_map])
     if not has_any:
         return {"vert": 0, "liga": 0, "dlig": 0, "ss01": 0, "salt": 0, "aalt": 0}
 
@@ -342,12 +367,20 @@ def apply_gsub_incremental(
             add_tag("salt", idx4)
             add_tag("ss01", idx4)
 
-    # 5. ！？ 与斜叹号连字（挂入 dlig，索引严格 > 第 4 步）
-    if dlig_map:
-        lk5 = _build_ligature_lookup(font, dlig_map)
-        if lk5 is not None:
-            idx5 = _append_lookup_to_list(gsub, lk5)
-            add_tag("dlig", idx5)
+    # 5. ！？ 与斜叹号 / 长线连字（索引严格 > 第 4 步；also_liga 同时挂入 liga + dlig）
+    also_liga_map = dict(dlig_also_liga_map or {})
+    pure_dlig_map = {k: v for k, v in (dlig_map or {}).items() if k not in also_liga_map}
+    if also_liga_map:
+        lk5a = _build_ligature_lookup(font, also_liga_map)
+        if lk5a is not None:
+            idx5a = _append_lookup_to_list(gsub, lk5a)
+            add_tag("liga", idx5a)
+            add_tag("dlig", idx5a)
+    if pure_dlig_map:
+        lk5b = _build_ligature_lookup(font, pure_dlig_map)
+        if lk5b is not None:
+            idx5b = _append_lookup_to_list(gsub, lk5b)
+            add_tag("dlig", idx5b)
 
     # 6. aalt 追加候选（斜感叹号等单字替代）
     aalt_alts: dict[str, list[str]] = {}
@@ -363,8 +396,8 @@ def apply_gsub_incremental(
     _append_feature_lookups_and_rebuild_scripts(gsub, tag_lookups)
     return {
         "vert": len(vert_map or {}) + len(fallback_vert_map or {}),
-        "liga": len(wave_liga_map or {}),
-        "dlig": len(dlig_map or {}) + len(wave_liga_map or {}),
+        "liga": len(wave_liga_map or {}) + len(also_liga_map),
+        "dlig": len(pure_dlig_map) + len(also_liga_map) + len(wave_liga_map or {}),
         "ss01": len(slant_map or {}),
         "salt": len(slant_map or {}),
         "aalt": len(aalt_alts),

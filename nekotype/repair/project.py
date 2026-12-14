@@ -62,6 +62,7 @@ SAFE_RECOMMENDED_IDS: tuple[str, ...] = (
     "pu.kana",
     "gp.vhal",
     "gp.vkrn",
+    "ot.drop_aat",
     "lg.exclaim",
     "lg.wave",
 )
@@ -188,11 +189,11 @@ def _char_highlighted_by_item(
     if highlight_item_id == "pu.colon":
         return any(c in "：；" for c in ch)
     if highlight_item_id in ("lg.exclaim", "lg.slant", "lg.slant_lig"):
-        return any(c in "！？" for c in ch) or ("dlig" in feats or "salt/ss01" in feats)
+        return any(c in "！？" for c in ch) or ("dlig" in feats or "liga" in feats or "salt/ss01" in feats)
     if highlight_item_id == "lg.wave":
         return any(c in "〜～" for c in ch)
     if highlight_item_id == "lg.dash":
-        return "—" in ch
+        return any(c in "—―─" for c in ch)
     if highlight_item_id == "lg.ellipsis":
         return "…" in ch
     if highlight_item_id == "gp.vhal":
@@ -814,7 +815,7 @@ class RepairProject:
             if item.stage != "post_ot":
                 item.apply(font, cfg_map.get(item.id, {}), ctx)
 
-        if any([ctx.vert_map, ctx.wave_liga_map, ctx.fallback_vert_map, ctx.slant_map, ctx.dlig_map]):
+        if any([ctx.vert_map, ctx.wave_liga_map, ctx.fallback_vert_map, ctx.slant_map, ctx.dlig_also_liga_map, ctx.dlig_map]):
             apply_gsub_incremental(
                 font,
                 vert_map=ctx.vert_map or None,
@@ -822,6 +823,7 @@ class RepairProject:
                 fallback_vert_map=ctx.fallback_vert_map or None,
                 slant_map=ctx.slant_map or None,
                 dlig_map=ctx.dlig_map or None,
+                dlig_also_liga_map=ctx.dlig_also_liga_map or None,
             )
         if any([ctx.vpal_map, ctx.vhal_map, ctx.vkrn_pairs]):
             apply_gpos_incremental(
@@ -838,11 +840,15 @@ class RepairProject:
         # O6: 测试可关闭 restore_undeclared_tables，平时保留未声明原表字节以保证逐字节零差异
         if self.restore_undeclared_tables:
             declared_tables: set[str] = set()
+            removed_tables: set[str] = set()
             for item in enabled_items:
                 fp = item.footprint(self._orig_font, cfg_map.get(item.id, {}), ctx)
-                declared_tables |= fp.tables | fp.may_add_tables
+                declared_tables |= fp.tables | fp.may_add_tables | fp.may_remove_tables
+                removed_tables |= fp.may_remove_tables
             for tag in list(self._orig_font.keys()):
                 if tag in ("GlyphOrder", "head", "loca", "maxp", "post", "hhea", "vhea", "hmtx", "vmtx", "glyf", "CFF "):
+                    continue
+                if tag in removed_tables and tag not in font:
                     continue
                 if tag not in declared_tables and tag in font:
                     raw_tbl = DefaultTable(tag)

@@ -62,8 +62,9 @@ def verify_repair_footprint(
         }
 
     # 1. 不允许意外删除表
-    if diff["removed_tables"]:
-        errors.append(f"意外删除了原表：{', '.join(diff['removed_tables'])}")
+    extra_removed_tables = sorted(set(diff["removed_tables"]) - merged.may_remove_tables)
+    if extra_removed_tables:
+        errors.append(f"意外删除了原表：{', '.join(extra_removed_tables)}")
 
     # 2. 新增表必须落在 may_add_tables 内
     extra_added_tables = sorted(set(diff["added_tables"]) - merged.may_add_tables)

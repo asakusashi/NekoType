@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from nekotype.repair.base import RepairItem
+from nekotype.repair.items.aat_items import OtDropAatItem
 from nekotype.repair.items.gpos_items import GpVhalItem, GpVkrnItem, GpVpalItem
 from nekotype.repair.items.ligature_common import (
     ALL_EXCLAIM_COMBOS,
@@ -63,6 +64,7 @@ ALL_REPAIR_ITEMS: list[RepairItem] = [
     GpVpalItem(),
     GpVhalItem(),
     GpVkrnItem(),
+    OtDropAatItem(),
     LgExclaimItem(),
     LgSlantItem(),
     LgSlantLigItem(),

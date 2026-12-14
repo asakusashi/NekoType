@@ -37,6 +37,7 @@ class Footprint:
     """修改项声明的允许改动范围（用于第八节改动范围核验）。"""
     tables: set[str] = field(default_factory=set)
     may_add_tables: set[str] = field(default_factory=set)
+    may_remove_tables: set[str] = field(default_factory=set)
     hhea_fields: set[str] = field(default_factory=set)
     vhea_fields: set[str] = field(default_factory=set)
     os2_fields: set[str] = field(default_factory=set)
@@ -53,6 +54,7 @@ class Footprint:
     def merge(self, other: "Footprint") -> None:
         self.tables |= other.tables
         self.may_add_tables |= other.may_add_tables
+        self.may_remove_tables |= other.may_remove_tables
         self.hhea_fields |= other.hhea_fields
         self.vhea_fields |= other.vhea_fields
         self.os2_fields |= other.os2_fields
@@ -80,7 +82,8 @@ class RepairContext:
     wave_liga_map: dict[tuple[str, ...], str] = field(default_factory=dict) # 2. 波浪连字 liga+dlig
     fallback_vert_map: dict[str, str] = field(default_factory=dict)         # 3. 兜底 vert
     slant_map: dict[str, str] = field(default_factory=dict)                 # 4. salt + ss01 + aalt
-    dlig_map: dict[tuple[str, ...], str] = field(default_factory=dict)      # 5. ！？与斜叹号/长线 dlig
+    dlig_also_liga_map: dict[tuple[str, ...], str] = field(default_factory=dict) # 5a. 同时挂入 liga+dlig 的连字
+    dlig_map: dict[tuple[str, ...], str] = field(default_factory=dict)      # 5b. ！？与斜叹号/长线 dlig
     # GPOS 3 个增量映射
     vpal_map: dict[str, tuple[int, int]] = field(default_factory=dict)
     vhal_map: dict[str, tuple[int, int]] = field(default_factory=dict)

@@ -9,7 +9,7 @@ from fontTools.ttLib import TTFont
 
 from nekotype.repair.base import Finding, Footprint, RepairContext, RepairItem
 from nekotype.repair.items.ligature_common import _glyph_table_set, _set_v_advance
-from nekotype.repair.ot_merge import read_ligature_map
+from nekotype.repair.ot_merge import get_effective_vert_variants, read_ligature_map
 from nekotype.shared.glyph_ops import (
     get_glyph_bounds,
     get_path_bounds,
@@ -215,7 +215,12 @@ class LgWaveItem(RepairItem):
                 ctx.wave_liga_map[(g1, g2)] = h_actual
         ctx.fallback_vert_map[h_actual] = v_actual
 
-        v_gs = [ctx.vert_map[g] for g in all_gs if g in ctx.vert_map]
+        eff_vert = get_effective_vert_variants(font, ctx.vert_map)
+        v_gs: list[str] = []
+        for g in all_gs:
+            for vg in eff_vert.get(g, []):
+                if vg not in v_gs:
+                    v_gs.append(vg)
         for vg1 in v_gs:
             for vg2 in v_gs:
                 ctx.wave_liga_map[(vg1, vg2)] = v_actual
@@ -235,32 +240,44 @@ class LgDashItem(RepairItem):
     id = "lg.dash"
     group = "连字与替代集"
     title = "不断开长破折号（——）"
-    what = "将两个连续 —（U+2014）合成为不断开的 2-em 长破折号（含竖排长线），挂入 GSUB dlig"
-    why = "许多字体两个破折号之间有白边断缝，合成 2-em 连字保留手写纹理又不断开"
+    what = "将两个连续 — / ― / ─ 合成为不断开的 2-em 长破折号（含竖排长线），默认同时挂入 liga+dlig"
+    why = "许多字体两个破折号之间有白边断缝，合成 2-em 连字保留手写纹理又不断开，挂入 liga 后 PS 默认直接生效"
     risk = "低"
     sample_text = "声音——突然停住了。"
     defaults = {
-        "standard": {"enabled": False},
-        "handwriting": {"enabled": False},
+        "standard": {"enabled": False, "also_liga": True},
+        "handwriting": {"enabled": False, "also_liga": True},
     }
 
-    def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
+    def _find_dash_glyphs(self, font: TTFont) -> list[tuple[int, str]]:
         cmap = font.getBestCmap() or {}
-        dg = cmap.get(0x2014)
-        if not dg:
-            return Finding(False, False, 0, "字体缺少 U+2014（—）")
-        aw = font["hmtx"].metrics.get(dg, (0, 0))[0]
-        b = get_glyph_bounds(font, dg)
         upem = float(font["head"].unitsPerEm)
-        if aw <= 0 or not b or (b[2] - b[0]) < 0.2 * upem:
-            return Finding(False, False, 0, "U+2014 轮廓过窄或步进异常，不建议合成")
+        found: list[tuple[int, str]] = []
+        seen_g: set[str] = set()
+        for cp in (0x2014, 0x2015, 0x2500):
+            dg = cmap.get(cp)
+            if not dg or dg in seen_g:
+                continue
+            aw = font["hmtx"].metrics.get(dg, (0, 0))[0]
+            b = get_glyph_bounds(font, dg)
+            if aw > 0 and b and (b[2] - b[0]) >= 0.2 * upem:
+                found.append((cp, dg))
+                seen_g.add(dg)
+        return found
+
+    def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
+        dashes = self._find_dash_glyphs(font)
+        if not dashes:
+            return Finding(False, False, 0, "字体缺少可用的全角破折号（U+2014 / U+2015 / U+2500）")
         dlig = read_ligature_map(font, "dlig")
-        has = (dg, dg) in dlig
+        liga = read_ligature_map(font, "liga")
+        primary_g = dashes[0][1]
+        has = (primary_g, primary_g) in dlig or (primary_g, primary_g) in liga
         return Finding(
             need_fix=not has,
             already_exists=has,
-            count=0 if has else 1,
-            summary="已有 —— 长破折号连字" if has else "可合并 —— 为 2-em 不断开长破折号",
+            count=0 if has else len(dashes),
+            summary="已有 —— 长破折号连字" if has else f"可合并 {len(dashes)} 种破折号（——）为 2-em 不断开长线",
         )
 
     def footprint(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> Footprint:
@@ -272,21 +289,21 @@ class LgDashItem(RepairItem):
         return fp
 
     def apply(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> None:
-        cmap = font.getBestCmap() or {}
-        dg = cmap.get(0x2014)
-        if not dg or font["hmtx"].metrics.get(dg, (0, 0))[0] <= 0:
+        dashes = self._find_dash_glyphs(font)
+        if not dashes:
             return
+        primary_cp, primary_g = dashes[0]
         upem = float(font["head"].unitsPerEm)
-        built = _build_long_dash_paths(glyph_to_path(font, dg), upem, ctx.vert_origin_y)
+        built = _build_long_dash_paths(glyph_to_path(font, primary_g), upem, ctx.vert_origin_y)
         if not built:
             return
         h_dash, v_dash = built
 
         h_gn = unique_glyph_name(font, "nk_long_dash.h")
         v_gn = unique_glyph_name(font, "nk_long_dash.v")
-        h_actual = write_glyph_path(font, h_gn, h_dash, donor_glyph_name=dg, advance_width=int(round(2.0 * upem)))
+        h_actual = write_glyph_path(font, h_gn, h_dash, donor_glyph_name=primary_g, advance_width=int(round(2.0 * upem)))
         _set_v_advance(font, h_actual, int(round(upem)), ctx.vert_origin_y)
-        v_actual = write_glyph_path(font, v_gn, v_dash, donor_glyph_name=dg, advance_width=int(round(upem)))
+        v_actual = write_glyph_path(font, v_gn, v_dash, donor_glyph_name=primary_g, advance_width=int(round(upem)))
         _set_v_advance(font, v_actual, int(round(2.0 * upem)), ctx.vert_origin_y)
         ctx.added_glyphs.extend([h_actual, v_actual])
         ctx.added_glyph_meta.extend([
@@ -294,31 +311,50 @@ class LgDashItem(RepairItem):
             {"glyph": v_actual, "label": "——(竖)", "purpose": "竖排长破折号"},
         ])
 
-        ctx.dlig_map[(dg, dg)] = h_actual
-        dg_v = ctx.vert_map.get(dg)
-        if dg_v and dg_v != dg:
-            ctx.dlig_map[(dg_v, dg_v)] = v_actual
+        also_liga = bool(cfg.get("also_liga", True))
+        target_map = ctx.dlig_also_liga_map if also_liga else ctx.dlig_map
+        all_gs = [dg for _cp, dg in dashes]
+        for g1 in all_gs:
+            for g2 in all_gs:
+                target_map[(g1, g2)] = h_actual
+
+        eff_vert = get_effective_vert_variants(font, ctx.vert_map)
+        v_gs: list[str] = []
+        for dg in all_gs:
+            for vg in eff_vert.get(dg, []):
+                if vg not in v_gs:
+                    v_gs.append(vg)
+        for vg1 in v_gs:
+            for vg2 in v_gs:
+                target_map[(vg1, vg2)] = v_actual
+
         ctx.fallback_vert_map[h_actual] = v_actual
-        ctx.item_notes[self.id] = {"generated": [h_actual, v_actual]}
+        ctx.item_notes[self.id] = {
+            "generated": [h_actual, v_actual],
+            "also_liga": also_liga,
+            "cps": [hex(cp) for cp, _ in dashes],
+        }
 
     def explain(self, cfg: dict[str, Any], diff: dict[str, Any], ctx: RepairContext) -> str:
         if not cfg.get("enabled", False):
             return "已关闭 · 未生成不断开长破折号 ✓"
-        gen = ctx.item_notes.get(self.id, {}).get("generated", [])
-        return f"GSUB dlig：已构建 2-em 长破折号横/竖变体（{', '.join(gen)}）" if gen else "未生成长破折号"
+        note = ctx.item_notes.get(self.id, {})
+        gen = note.get("generated", [])
+        tags = "liga+dlig" if note.get("also_liga", True) else "dlig"
+        return f"GSUB {tags}：已构建 2-em 长破折号横/竖变体（{', '.join(gen)}）" if gen else "未生成长破折号"
 
 
 class LgEllipsisItem(RepairItem):
     id = "lg.ellipsis"
     group = "连字与替代集"
     title = "均匀 6 点省略号（……）"
-    what = "将两个连续 …（U+2026）重排为点距严格均匀的 6 点省略号（含竖排），挂入 GSUB dlig"
+    what = "将两个连续 …（U+2026）重排为点距严格均匀的 6 点省略号（含竖排），默认同时挂入 liga+dlig"
     why = "标准 3 点省略号左右留白不均，连续输入两个时中间间距与两端差异明显"
     risk = "低"
     sample_text = "停下……别再说了。"
     defaults = {
-        "standard": {"enabled": False},
-        "handwriting": {"enabled": False},
+        "standard": {"enabled": False, "also_liga": True},
+        "handwriting": {"enabled": False, "also_liga": True},
     }
 
     def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
@@ -327,7 +363,8 @@ class LgEllipsisItem(RepairItem):
         if not eg or not get_glyph_bounds(font, eg):
             return Finding(False, False, 0, "字体缺少 U+2026（…）")
         dlig = read_ligature_map(font, "dlig")
-        has = (eg, eg) in dlig
+        liga = read_ligature_map(font, "liga")
+        has = (eg, eg) in dlig or (eg, eg) in liga
         return Finding(
             need_fix=not has,
             already_exists=has,
@@ -366,15 +403,19 @@ class LgEllipsisItem(RepairItem):
             {"glyph": v_actual, "label": "……(竖)", "purpose": "竖排 6 点省略号"},
         ])
 
-        ctx.dlig_map[(eg, eg)] = h_actual
-        eg_v = ctx.vert_map.get(eg)
-        if eg_v and eg_v != eg:
-            ctx.dlig_map[(eg_v, eg_v)] = v_actual
+        also_liga = bool(cfg.get("also_liga", True))
+        target_map = ctx.dlig_also_liga_map if also_liga else ctx.dlig_map
+        target_map[(eg, eg)] = h_actual
+        eff_vert = get_effective_vert_variants(font, ctx.vert_map)
+        for eg_v in eff_vert.get(eg, []):
+            target_map[(eg_v, eg_v)] = v_actual
         ctx.fallback_vert_map[h_actual] = v_actual
-        ctx.item_notes[self.id] = {"generated": [h_actual, v_actual]}
+        ctx.item_notes[self.id] = {"generated": [h_actual, v_actual], "also_liga": also_liga}
 
     def explain(self, cfg: dict[str, Any], diff: dict[str, Any], ctx: RepairContext) -> str:
         if not cfg.get("enabled", False):
             return "已关闭 · 未生成均匀 6 点省略号 ✓"
-        gen = ctx.item_notes.get(self.id, {}).get("generated", [])
-        return f"GSUB dlig：已构建均匀 6 点省略号横/竖变体（{', '.join(gen)}）" if gen else "未生成省略号"
+        note = ctx.item_notes.get(self.id, {})
+        gen = note.get("generated", [])
+        tags = "liga+dlig" if note.get("also_liga", True) else "dlig"
+        return f"GSUB {tags}：已构建均匀 6 点省略号横/竖变体（{', '.join(gen)}）" if gen else "未生成省略号"

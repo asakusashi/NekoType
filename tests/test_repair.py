@@ -514,6 +514,160 @@ class TestRepairStudio(unittest.TestCase):
         )
         self.assertTrue(any(it["highlighted"] for it in prev["after"]["items"]))
 
+    def test_drop_aat_tables_and_footprint(self) -> None:
+        """建议 1：ot.drop_aat 检测并安全清理互斥 Apple AAT 表（mort / morx），通过 Footprint 核验。"""
+        from fontTools.ttLib.tables.DefaultTable import DefaultTable
+
+        orig_base = _build_repair_test_ttf(with_vmtx=True)
+        font = TTFont(io.BytesIO(orig_base), recalcTimestamp=False, recalcBBoxes=False)
+        for tag in ("mort", "morx"):
+            t = DefaultTable(tag)
+            t.data = b"\x00\x01\x00\x00\x00\x00\x00\x00"
+            font[tag] = t
+        buf = io.BytesIO()
+        font.save(buf)
+        orig_with_aat = buf.getvalue()
+
+        proj = RepairProject(background_verify_delay=0.0)
+        st = proj.load_font_bytes(orig_with_aat, "aat.ttf")
+        item_map = {it["id"]: it for it in st["items"]}
+        self.assertTrue(item_map["ot.drop_aat"]["finding"]["need_fix"])
+        self.assertEqual(item_map["ot.drop_aat"]["finding"]["count"], 2)
+
+        # 未开启时不删原表
+        exported0, _f0, rep0 = proj.export_font_bytes()
+        self.assertEqual(exported0, orig_with_aat)
+        self.assertTrue(rep0["verify"]["passed"])
+
+        # 开启后干净移除 mort 与 morx 并通过核验
+        proj.set_item("ot.drop_aat", {"enabled": True})
+        exported1, _f1, rep1 = proj.export_font_bytes()
+        self.assertTrue(rep1["verify"]["passed"], msg=str(rep1["verify"]["errors"]))
+        self.assertEqual(sorted(rep1["tables"]["removed"]), ["mort", "morx"])
+        out_font = TTFont(io.BytesIO(exported1))
+        self.assertNotIn("mort", out_font)
+        self.assertNotIn("morx", out_font)
+
+    def test_ligatures_inherit_existing_vert_vrt2(self) -> None:
+        """建议 2：仅开连字项时，自动读取原字体已有 vert / vrt2 映射并生成竖排连字版本。"""
+        orig_base = _build_repair_test_ttf(with_vmtx=True, with_existing_gsub=False)
+        font = TTFont(io.BytesIO(orig_base), recalcTimestamp=False, recalcBBoxes=False)
+        upem = int(font["head"].unitsPerEm)
+        cmap = font.getBestCmap() or {}
+        wave_g = cmap[ord("〜")]
+        dash_g = cmap[ord("—")]
+        ex_g = cmap[ord("！")]
+        glyf = font["glyf"]
+        hmtx = font["hmtx"].metrics
+        vmtx = font["vmtx"].metrics
+        order = list(font.getGlyphOrder())
+
+        vert_fixtures = {
+            wave_g: (f"{wave_g}.orig_vert", _draw_rect_tt(440, 100, 560, 760)),
+            dash_g: (f"{dash_g}.orig_vrt2", _draw_rect_tt(460, 40, 540, 820)),
+            ex_g: (f"{ex_g}.orig_vert", _draw_rect_tt(440, 120, 560, 780)),
+        }
+        for _base, (vg, path) in vert_fixtures.items():
+            pen = TTGlyphPen(None)
+            path.draw(pen)
+            order.append(vg)
+            font.setGlyphOrder(order)
+            glyf[vg] = pen.glyph(dropImpliedOnCurves=True)
+            glyf[vg].recalcBounds(glyf)
+            hmtx[vg] = (upem, int(round(glyf[vg].xMin)))
+            vmtx[vg] = (upem, 80)
+        font["maxp"].numGlyphs = len(order)
+
+        # wave/exclam 放在 vert，emdash 故意只放在 vrt2
+        apply_gsub_incremental(
+            font,
+            vert_map={wave_g: f"{wave_g}.orig_vert", ex_g: f"{ex_g}.orig_vert"},
+        )
+        # 追加一条单独的 vrt2 映射到 dash_g.orig_vrt2
+        from fontTools.otlLib.builder import SingleSubstBuilder
+        from nekotype.repair.ot_merge import _append_feature_lookups_and_rebuild_scripts, _append_lookup_to_list
+        sb = SingleSubstBuilder(font, None)
+        sb.mapping[dash_g] = f"{dash_g}.orig_vrt2"
+        lk = sb.build()
+        gsub = font["GSUB"].table
+        idx = _append_lookup_to_list(gsub, lk)
+        _append_feature_lookups_and_rebuild_scripts(gsub, {"vrt2": [idx]})
+
+        buf = io.BytesIO()
+        font.save(buf)
+
+        proj = RepairProject(background_verify_delay=0.0)
+        proj.load_font_bytes(buf.getvalue(), "existing_vert.ttf")
+        for iid in ("lg.wave", "lg.dash", "lg.exclaim"):
+            proj.set_item(iid, {"enabled": True})
+        exported, _fn, rep = proj.export_font_bytes()
+        self.assertTrue(rep["verify"]["passed"], msg=str(rep["verify"]["errors"]))
+
+        out_font = TTFont(io.BytesIO(exported))
+        liga_map = read_ligature_map(out_font, "liga")
+        dlig_map = read_ligature_map(out_font, "dlig")
+        self.assertIn((f"{wave_g}.orig_vert", f"{wave_g}.orig_vert"), liga_map)
+        self.assertIn((f"{dash_g}.orig_vrt2", f"{dash_g}.orig_vrt2"), liga_map)
+        self.assertIn((f"{ex_g}.orig_vert", f"{ex_g}.orig_vert"), dlig_map)
+
+    def test_ligature_also_liga_option(self) -> None:
+        """建议 3：连字支持 also_liga 选项，同时确保 lookup 顺序依然严格符合规范。"""
+        orig = _build_repair_test_ttf(with_vmtx=True)
+        proj = RepairProject(background_verify_delay=0.0)
+        proj.load_font_bytes(orig, "liga_opt.ttf")
+        proj.set_item("lg.dash", {"enabled": True, "also_liga": False})
+        proj.set_item("lg.exclaim", {"enabled": True, "also_liga": True})
+        proj.set_item("lg.slant", {"enabled": True})
+        exported, _fn, rep = proj.export_font_bytes()
+        self.assertTrue(rep["verify"]["passed"], msg=str(rep["verify"]["errors"]))
+
+        out_font = TTFont(io.BytesIO(exported))
+        cmap = out_font.getBestCmap() or {}
+        dash_g = cmap[ord("—")]
+        ex_g = cmap[ord("！")]
+        liga_map = read_ligature_map(out_font, "liga")
+        dlig_map = read_ligature_map(out_font, "dlig")
+        # lg.dash 关闭 also_liga：只在 dlig，不在 liga
+        self.assertNotIn((dash_g, dash_g), liga_map)
+        self.assertIn((dash_g, dash_g), dlig_map)
+        # lg.exclaim 开启 also_liga：同时在 liga 和 dlig
+        self.assertIn((ex_g, ex_g), liga_map)
+        self.assertIn((ex_g, ex_g), dlig_map)
+
+    def test_u2500_box_drawings_vertical_dash_support(self) -> None:
+        """补充 U+2500（─）的竖排生成与长破折号连字支持。"""
+        orig_base = _build_repair_test_ttf(with_vmtx=True)
+        font = TTFont(io.BytesIO(orig_base), recalcTimestamp=False, recalcBBoxes=False)
+        upem = int(font["head"].unitsPerEm)
+        order = list(font.getGlyphOrder())
+        p = _draw_rect_tt(0, 320, 1000, 380)
+        pen = TTGlyphPen(None)
+        p.draw(pen)
+        order.append("box_h")
+        font.setGlyphOrder(order)
+        font["glyf"]["box_h"] = pen.glyph(dropImpliedOnCurves=True)
+        font["glyf"]["box_h"].recalcBounds(font["glyf"])
+        font["hmtx"].metrics["box_h"] = (upem, 0)
+        font["vmtx"].metrics["box_h"] = (upem, 100)
+        font["maxp"].numGlyphs = len(order)
+        add_cmap_mapping(font, 0x2500, "box_h")
+        buf = io.BytesIO()
+        font.save(buf)
+
+        proj = RepairProject(background_verify_delay=0.0)
+        proj.load_font_bytes(buf.getvalue(), "u2500.ttf")
+        proj.set_item("pu.v_gen", {"enabled": True})
+        proj.set_item("lg.dash", {"enabled": True})
+        exported, _fn, rep = proj.export_font_bytes()
+        self.assertTrue(rep["verify"]["passed"], msg=str(rep["verify"]["errors"]))
+
+        out_font = TTFont(io.BytesIO(exported))
+        vmap = read_single_subst_map(out_font, "vert")
+        liga = read_ligature_map(out_font, "liga")
+        self.assertIn("box_h", vmap)
+        self.assertIn(("box_h", "box_h"), liga)
+        self.assertIn((vmap["box_h"], vmap["box_h"]), liga)
+
 
 if __name__ == "__main__":
     unittest.main()

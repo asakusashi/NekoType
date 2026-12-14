@@ -17,7 +17,7 @@ from nekotype.repair.items.ligature_common import (
     _glyph_table_set,
     _set_v_advance,
 )
-from nekotype.repair.ot_merge import read_ligature_map, read_single_subst_map
+from nekotype.repair.ot_merge import get_effective_vert_variants, read_ligature_map, read_single_subst_map
 from nekotype.shared.glyph_ops import (
     get_path_bounds,
     glyph_to_path,
@@ -43,6 +43,7 @@ class LgExclaimItem(RepairItem):
             "stroke_comp_factor": 0.35,
             "jitter": 0.0,
             "jitter_seed": 2026,
+            "also_liga": False,
         },
         "handwriting": {
             "enabled": False,
@@ -51,6 +52,7 @@ class LgExclaimItem(RepairItem):
             "stroke_comp_factor": 0.0,
             "jitter": 0.18,
             "jitter_seed": 2026,
+            "also_liga": False,
         },
     }
 
@@ -59,11 +61,12 @@ class LgExclaimItem(RepairItem):
         ex_g = cmap.get(ord("！"))
         q_g = cmap.get(ord("？"))
         dlig = read_ligature_map(font, "dlig")
+        liga = read_ligature_map(font, "liga")
         existing: list[str] = []
         if ex_g and q_g:
             for combo in ALL_EXCLAIM_COMBOS:
                 seq = tuple(ex_g if ch == "！" else q_g for ch in combo)
-                if seq in dlig:
+                if seq in dlig or seq in liga:
                     existing.append(combo)
         if not ex_g:
             return Finding(False, False, 0, "字体缺少全角「！」，无法生成连字")
@@ -109,6 +112,13 @@ class LgExclaimItem(RepairItem):
         combos.sort(key=len, reverse=True)
 
         existing_dlig = read_ligature_map(font, "dlig")
+        also_liga = bool(cfg.get("also_liga", False))
+        existing_liga = read_ligature_map(font, "liga") if also_liga else {}
+        target_map = ctx.dlig_also_liga_map if also_liga else ctx.dlig_map
+        eff_vert = get_effective_vert_variants(font, ctx.vert_map)
+        ex_variants = eff_vert.get(ex_g, [])
+        q_variants = eff_vert.get(q_g, []) if q_g else []
+
         comp_stroke = bool(cfg.get("compensate_stroke", True))
         comp_factor = float(cfg.get("stroke_comp_factor", 0.35))
         jitter = float(cfg.get("jitter", 0.0))
@@ -118,7 +128,7 @@ class LgExclaimItem(RepairItem):
         skipped_existing: list[str] = []
         for idx, combo in enumerate(combos):
             seq = tuple(ex_g if ch == "！" else (q_g or ex_g) for ch in combo)
-            if seq in existing_dlig or seq in ctx.dlig_map:
+            if seq in existing_dlig or seq in existing_liga or seq in ctx.dlig_map or seq in ctx.dlig_also_liga_map:
                 skipped_existing.append(combo)
                 continue
             merged, adv_w = _build_exclaim_combo_path(
@@ -131,17 +141,25 @@ class LgExclaimItem(RepairItem):
             _set_v_advance(font, actual, int(round(upem)), ctx.vert_origin_y)
             ctx.added_glyphs.append(actual)
             ctx.added_glyph_meta.append({"glyph": actual, "label": combo, "purpose": "！？连字"})
-            ctx.dlig_map[seq] = actual
+            target_map[seq] = actual
 
-            v_ex = ctx.vert_map.get(ex_g)
-            v_q = ctx.vert_map.get(q_g) if q_g else None
-            if (v_ex and v_ex != ex_g) or (v_q and q_g and v_q != q_g):
-                v_seq = tuple((v_ex or ex_g) if ch == "！" else ((v_q or q_g) or ex_g) for ch in combo)
-                if v_seq not in ctx.dlig_map:
-                    ctx.dlig_map[v_seq] = actual
+            # 同时读取既有 vert/vrt2 与本次新建的竖排变体，写入对应竖排序列
+            ex_cands = [ex_g, *ex_variants]
+            q_cands = [q_g or ex_g, *(q_variants if q_g else ex_variants)]
+            for v_ex in ex_cands:
+                for v_q in q_cands:
+                    if v_ex == ex_g and v_q == (q_g or ex_g):
+                        continue
+                    v_seq = tuple(v_ex if ch == "！" else v_q for ch in combo)
+                    if v_seq not in target_map:
+                        target_map[v_seq] = actual
             generated.append(combo)
 
-        ctx.item_notes[self.id] = {"generated": generated, "skipped_existing": skipped_existing}
+        ctx.item_notes[self.id] = {
+            "generated": generated,
+            "skipped_existing": skipped_existing,
+            "also_liga": also_liga,
+        }
 
     def explain(self, cfg: dict[str, Any], diff: dict[str, Any], ctx: RepairContext) -> str:
         if not cfg.get("enabled", False):
@@ -149,7 +167,8 @@ class LgExclaimItem(RepairItem):
         note = ctx.item_notes.get(self.id, {})
         gen = note.get("generated", [])
         sk = note.get("skipped_existing", [])
-        parts = [f"GSUB dlig：新增 {len(gen)} 组连字（{' '.join(gen[:6])}{'…' if len(gen) > 6 else ''}）"]
+        tags = "liga+dlig" if note.get("also_liga") else "dlig"
+        parts = [f"GSUB {tags}：新增 {len(gen)} 组连字（{' '.join(gen[:6])}{'…' if len(gen) > 6 else ''}）"]
         if sk:
             parts.append(f"保留字体已有 {len(sk)} 组")
         return "；".join(parts)
@@ -211,8 +230,8 @@ class LgSlantItem(RepairItem):
         ctx.added_glyphs.append(actual)
         ctx.added_glyph_meta.append({"glyph": actual, "label": "！（斜）", "purpose": "salt/ss01 斜叹号"})
         ctx.slant_map[ex_g] = actual
-        ex_v = ctx.vert_map.get(ex_g)
-        if ex_v and ex_v != ex_g:
+        eff_vert = get_effective_vert_variants(font, ctx.vert_map)
+        for ex_v in eff_vert.get(ex_g, []):
             ctx.slant_map[ex_v] = actual
 
         ctx.slant_exclaim_glyph = actual
@@ -238,8 +257,8 @@ class LgSlantLigItem(RepairItem):
     requires = ("lg.slant", "lg.exclaim")
     sample_text = "啊！！真的吗！？！"
     defaults = {
-        "standard": {"enabled": False},
-        "handwriting": {"enabled": False},
+        "standard": {"enabled": False, "also_liga": False},
+        "handwriting": {"enabled": False, "also_liga": False},
     }
 
     def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
@@ -277,7 +296,10 @@ class LgSlantLigItem(RepairItem):
 
         targets = SLANT_ALL_EX_COMBOS + SLANT_MIXED_COMBOS
         targets.sort(key=len, reverse=True)
-        q_v = ctx.vert_map.get(q_g) if q_g else None
+        eff_vert = get_effective_vert_variants(font, ctx.vert_map)
+        q_variants = eff_vert.get(q_g, []) if q_g else []
+        also_liga = bool(cfg.get("also_liga", False))
+        target_map = ctx.dlig_also_liga_map if also_liga else ctx.dlig_map
 
         generated: list[str] = []
         for idx, combo in enumerate(targets):
@@ -295,13 +317,14 @@ class LgSlantLigItem(RepairItem):
             ctx.added_glyph_meta.append({"glyph": actual, "label": combo, "purpose": "斜叹号连字"})
 
             seq = tuple(ex_slant_g if ch == "！" else (q_g or ex_slant_g) for ch in combo)
-            ctx.dlig_map[seq] = actual
-            if q_v and q_g and q_v != q_g and "？" in combo:
-                v_seq = tuple(ex_slant_g if ch == "！" else q_v for ch in combo)
-                ctx.dlig_map[v_seq] = actual
+            target_map[seq] = actual
+            if "？" in combo:
+                for q_v in q_variants:
+                    v_seq = tuple(ex_slant_g if ch == "！" else q_v for ch in combo)
+                    target_map[v_seq] = actual
             generated.append(combo)
 
-        ctx.item_notes[self.id] = {"generated": generated}
+        ctx.item_notes[self.id] = {"generated": generated, "also_liga": also_liga}
 
     def explain(self, cfg: dict[str, Any], diff: dict[str, Any], ctx: RepairContext) -> str:
         if not cfg.get("enabled", False):
@@ -310,4 +333,5 @@ class LgSlantLigItem(RepairItem):
         gen = note.get("generated", [])
         if not gen and note.get("reason"):
             return f"未生成（{note['reason']}）"
-        return f"GSUB dlig：已构建 {len(gen)} 组斜叹号及混排连字"
+        tags = "liga+dlig" if note.get("also_liga") else "dlig"
+        return f"GSUB {tags}：已构建 {len(gen)} 组斜叹号及混排连字"

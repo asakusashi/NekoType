@@ -712,6 +712,10 @@
           <input id="rep-p-lgcomp" type="checkbox" ${cfg.compensate_stroke ? "checked" : ""} />
           <span>横压后自动笔画粗细补偿（标准体推荐）</span>
         </label>
+        <label class="check-inline">
+          <input id="rep-p-lg-liga" type="checkbox" ${cfg.also_liga ? "checked" : ""} />
+          <span>同时挂入标准连字 <code>liga</code>（PS 默认生效，免勾自由连字）</span>
+        </label>
         <div class="slider-row">
           <label class="slider-label">手写随机抖动</label>
           <input id="rep-p-lgjit" type="range" min="0" max="0.6" step="0.02" value="${Number(cfg.jitter ?? 0)}" />
@@ -721,6 +725,7 @@
         <div id="rep-p-combos" class="rep-combo-grid"></div>
       `;
       $("rep-p-lgcomp").addEventListener("change", (e) => applyPatch({ compensate_stroke: e.target.checked }));
+      $("rep-p-lg-liga").addEventListener("change", (e) => applyPatch({ also_liga: e.target.checked }));
       const jSl = $("rep-p-lgjit");
       jSl.addEventListener("input", () => { $("rep-p-lgjit-val").textContent = Number(jSl.value).toFixed(2); });
       jSl.addEventListener("change", () => applyPatch({ jitter: Number(jSl.value) }));
@@ -752,6 +757,19 @@
       const sl = $("rep-p-slantdeg");
       sl.addEventListener("input", () => { $("rep-p-slantdeg-val").textContent = `${sl.value}°`; });
       sl.addEventListener("change", () => applyPatch({ slant_deg: Number(sl.value) }));
+      return;
+    }
+
+    if (id === "lg.slant_lig" || id === "lg.dash" || id === "lg.ellipsis") {
+      const defaultLiga = id === "lg.dash" || id === "lg.ellipsis";
+      const checked = cfg.also_liga !== undefined ? Boolean(cfg.also_liga) : defaultLiga;
+      host.innerHTML = `
+        <label class="check-inline">
+          <input id="rep-p-also-liga" type="checkbox" ${checked ? "checked" : ""} />
+          <span>同时挂入标准连字 <code>liga</code>（PS 默认直接生效；不勾则仅挂 <code>dlig</code>）</span>
+        </label>
+      `;
+      $("rep-p-also-liga").addEventListener("change", (e) => applyPatch({ also_liga: e.target.checked }));
       return;
     }
 
