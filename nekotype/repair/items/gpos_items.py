@@ -12,6 +12,7 @@ from typing import Any
 from fontTools.ttLib import TTFont
 
 from nekotype.repair.base import Finding, Footprint, RepairContext, RepairItem
+from nekotype.repair.items.vmetrics_items import _fast_scan_glyf_bboxes
 from nekotype.repair.ot_merge import count_feature_entries, get_feature_tags
 from nekotype.shared.glyph_ops import get_glyph_bounds
 
@@ -69,6 +70,11 @@ class GpVpalItem(RepairItem):
         min_pad = 0.055 * upem
         max_trim_side = 0.22 * upem
 
+        bboxes = ctx.font_cache.get("glyf_bboxes")
+        if bboxes is None:
+            bboxes = _fast_scan_glyf_bboxes(font)
+            ctx.font_cache["glyf_bboxes"] = bboxes
+
         for cp, gn in cmap.items():
             is_cjk_or_kana = (
                 0x3040 <= cp <= 0x30FF
@@ -79,7 +85,7 @@ class GpVpalItem(RepairItem):
             if not is_cjk_or_kana:
                 continue
             target_g = ctx.vert_map.get(gn, gn)
-            b = get_glyph_bounds(font, target_g)
+            b = bboxes.get(target_g) if target_g in bboxes else get_glyph_bounds(font, target_g)
             if not b:
                 continue
             y_min, y_max = b[1], b[3]

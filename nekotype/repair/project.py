@@ -841,19 +841,28 @@ class RepairProject:
         if self.restore_undeclared_tables:
             declared_tables: set[str] = set()
             removed_tables: set[str] = set()
+            allow_new_glyphs = False
             for item in enabled_items:
                 fp = item.footprint(self._orig_font, cfg_map.get(item.id, {}), ctx)
                 declared_tables |= fp.tables | fp.may_add_tables | fp.may_remove_tables
                 removed_tables |= fp.may_remove_tables
+                allow_new_glyphs = allow_new_glyphs or fp.allow_new_glyphs
             for tag in list(self._orig_font.keys()):
-                if tag in ("GlyphOrder", "head", "loca", "maxp", "post", "hhea", "vhea", "hmtx", "vmtx", "glyf", "CFF "):
+                if tag in ("GlyphOrder", "head", "loca", "maxp", "post", "hhea", "vhea", "hmtx", "vmtx"):
                     continue
+                if tag in ("glyf", "CFF "):
+                    if allow_new_glyphs or tag in declared_tables:
+                        continue
                 if tag in removed_tables and tag not in font:
                     continue
                 if tag not in declared_tables and tag in font:
                     raw_tbl = DefaultTable(tag)
                     raw_tbl.data = self._orig_font.getTableData(tag)
                     font.tables[tag] = raw_tbl
+                    if tag == "glyf" and "loca" in self._orig_font:
+                        raw_loca = DefaultTable("loca")
+                        raw_loca.data = self._orig_font.getTableData("loca")
+                        font.tables["loca"] = raw_loca
 
         out = io.BytesIO()
         font.save(out)

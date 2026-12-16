@@ -25,26 +25,33 @@ def _fast_scan_glyf_headers(font: TTFont) -> dict[str, tuple[bool, float | None]
     O(1) 零解码开销批量提取 TrueType 每个字形的 (是否有墨迹, yMax)：
     TrueType glyf 头固定前 10 字节为 >hhhhh (numberOfContours, xMin, yMin, xMax, yMax)。
     """
+    bboxes = _fast_scan_glyf_bboxes(font)
+    return {gn: (bb is not None, bb[3] if bb is not None else None) for gn, bb in bboxes.items()}
+
+
+def _fast_scan_glyf_bboxes(font: TTFont) -> dict[str, tuple[float, float, float, float] | None]:
+    """
+    O(1) 零解码开销批量提取 TrueType 每个字形的包围盒 (xMin, yMin, xMax, yMax)。
+    """
     order = font.getGlyphOrder()
     if "glyf" in font and "loca" in font:
         glyf_bytes = font.getTableData("glyf")
         loca_bytes = font.getTableData("loca")
         offsets = _parse_loca_offsets(loca_bytes, int(font["head"].indexToLocFormat), len(order))
         if offsets is not None and len(offsets) >= len(order) + 1:
-            res: dict[str, tuple[bool, float | None]] = {}
+            res: dict[str, tuple[float, float, float, float] | None] = {}
             for gid, gn in enumerate(order):
                 s, e = offsets[gid], offsets[gid + 1]
                 if e - s < 10:
-                    res[gn] = (False, None)
+                    res[gn] = None
                 else:
-                    n_cont, _xmin, _ymin, _xmax, ymax = struct.unpack_from(">hhhhh", glyf_bytes, s)
-                    res[gn] = (n_cont != 0, float(ymax) if n_cont != 0 else None)
+                    n_cont, xmin, ymin, xmax, ymax = struct.unpack_from(">hhhhh", glyf_bytes, s)
+                    res[gn] = (float(xmin), float(ymin), float(xmax), float(ymax)) if n_cont != 0 else None
             return res
 
     res = {}
     for gn in order:
-        b = get_glyph_bounds(font, gn)
-        res[gn] = (b is not None, float(b[3]) if b is not None else None)
+        res[gn] = get_glyph_bounds(font, gn)
     return res
 
 
@@ -254,9 +261,25 @@ class VmTsbItem(RepairItem):
 
     def footprint(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> Footprint:
         scope = cfg.get("scope", "abnormal")
+        upem = int(font["head"].unitsPerEm)
+        vm = font["vmtx"].metrics if "vmtx" in font else {}
+        targets = self._target_glyphs(font, cfg, ctx)
+        adv_fix_glyphs = {gn for gn in targets if vm.get(gn, (upem, 0))[0] <= 0}
+        tables = {"vmtx"} | ({"vhea"} if "vhea" in font else set())
+        vhea_fields = {"numberOfVMetrics"} if "vhea" in font else set()
         if scope == "all":
-            return Footprint(tables={"vmtx"}, allow_all_vmtx_tsb=True)
-        return Footprint(tables={"vmtx"}, allowed_vmtx_tsb_glyphs=self._target_glyphs(font, cfg, ctx))
+            return Footprint(
+                tables=tables,
+                vhea_fields=vhea_fields,
+                allow_all_vmtx_tsb=True,
+                allowed_vmtx_adv_glyphs=adv_fix_glyphs,
+            )
+        return Footprint(
+            tables=tables,
+            vhea_fields=vhea_fields,
+            allowed_vmtx_tsb_glyphs=targets,
+            allowed_vmtx_adv_glyphs=adv_fix_glyphs,
+        )
 
     def apply(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> None:
         if "vmtx" not in font:
@@ -328,7 +351,14 @@ class VmBlankAdvItem(RepairItem):
 
     def footprint(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> Footprint:
         gs = {gn for gn, _ in self._targets(font)}
-        return Footprint(tables={"vmtx"}, allowed_vmtx_adv_glyphs=gs, allowed_vmtx_tsb_glyphs=gs)
+        tables = {"vmtx"} | ({"vhea"} if "vhea" in font else set())
+        vhea_fields = {"numberOfVMetrics"} if "vhea" in font else set()
+        return Footprint(
+            tables=tables,
+            vhea_fields=vhea_fields,
+            allowed_vmtx_adv_glyphs=gs,
+            allowed_vmtx_tsb_glyphs=gs,
+        )
 
     def apply(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> None:
         if "vmtx" not in font:

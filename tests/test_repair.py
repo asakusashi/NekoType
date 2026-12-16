@@ -668,6 +668,28 @@ class TestRepairStudio(unittest.TestCase):
         self.assertIn(("box_h", "box_h"), liga)
         self.assertIn((vmap["box_h"], vmap["box_h"]), liga)
 
+    def test_vm_tsb_with_zero_adv_and_vpal_only_verify_pass(self) -> None:
+        """Bug 修复：含 adv=0 墨迹字形时，vm.tsb 与 gp.vpal 单独及组合开启均通过 Footprint 核验。"""
+        orig_base = _build_repair_test_ttf(with_vmtx=True)
+        font = TTFont(io.BytesIO(orig_base), recalcTimestamp=False, recalcBBoxes=False)
+        cmap = font.getBestCmap() or {}
+        # 故意把部分有墨迹的标点/汉字的 vmtx 设为 (0, 0)
+        for ch in ("！", "？", "。"):
+            gn = cmap.get(ord(ch))
+            if gn:
+                font["vmtx"].metrics[gn] = (0, 0)
+        buf = io.BytesIO()
+        font.save(buf)
+        bad_bytes = buf.getvalue()
+
+        for combo in (["vm.tsb"], ["gp.vpal"], ["vm.vhea_sign", "vm.blank_adv", "vm.tsb", "gp.vpal"]):
+            proj = RepairProject(background_verify_delay=0.0)
+            proj.load_font_bytes(bad_bytes, "mixed_zero.ttf")
+            for iid in combo:
+                proj.set_item(iid, {"enabled": True, "strength": 0.25} if iid == "gp.vpal" else {"enabled": True})
+            _exp, _fn, rep = proj.export_font_bytes()
+            self.assertTrue(rep["verify"]["passed"], msg=f"combo={combo} errors={rep['verify']['errors']}")
+
 
 if __name__ == "__main__":
     unittest.main()
