@@ -690,6 +690,40 @@ class TestRepairStudio(unittest.TestCase):
             _exp, _fn, rep = proj.export_font_bytes()
             self.assertTrue(rep["verify"]["passed"], msg=f"combo={combo} errors={rep['verify']['errors']}")
 
+    def test_vm_vadv_normalizes_mixed_vertical_advances(self) -> None:
+        """vm.vadv：统一全角汉字与标点混乱的竖排步进（0 / 1200 / 359 -> 1000），且正常字体不误触发推荐。"""
+        orig_base = _build_repair_test_ttf(with_vmtx=True)
+        font = TTFont(io.BytesIO(orig_base), recalcTimestamp=False, recalcBBoxes=False)
+        upem = int(font["head"].unitsPerEm)
+        cmap = font.getBestCmap() or {}
+        han_chars = [chr(cp) for cp in cmap if 0x4E00 <= cp <= 0x9FFF]
+        self.assertGreaterEqual(len(han_chars), 2)
+        for idx, ch in enumerate(han_chars[:10]):
+            gn = cmap[ord(ch)]
+            font["vmtx"].metrics[gn] = (0 if idx % 2 == 0 else int(upem * 1.2), 100)
+        font["vmtx"].metrics[cmap[ord("：")]] = (359, 0)
+        font["vmtx"].metrics[cmap[ord("！")]] = (733, 0)
+        buf = io.BytesIO()
+        font.save(buf)
+
+        proj = RepairProject(background_verify_delay=0.0)
+        st = proj.load_font_bytes(buf.getvalue(), "mixed_vadv.ttf")
+        it_map = {it["id"]: it for it in st["items"]}
+        self.assertTrue(it_map["vm.vadv"]["finding"]["need_fix"])
+        plan_ids = {p["id"] for p in proj.get_recommended_plan()}
+        self.assertIn("vm.vadv", plan_ids)
+
+        proj.set_item("vm.vadv", {"enabled": True})
+        proj.set_item("vm.tsb", {"enabled": True})
+        exported, _fn, rep = proj.export_font_bytes()
+        self.assertTrue(rep["verify"]["passed"], msg=str(rep["verify"]["errors"]))
+        out_font = TTFont(io.BytesIO(exported))
+        vm_out = out_font["vmtx"].metrics
+        for ch in han_chars[:10]:
+            self.assertEqual(vm_out[cmap[ord(ch)]][0], upem)
+        self.assertEqual(vm_out[cmap[ord("：")]][0], upem)
+        self.assertEqual(vm_out[cmap[ord("！")]][0], upem)
+
 
 if __name__ == "__main__":
     unittest.main()

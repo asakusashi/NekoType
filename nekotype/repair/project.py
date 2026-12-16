@@ -55,6 +55,7 @@ SAFE_RECOMMENDED_IDS: tuple[str, ...] = (
     "vm.create",
     "vm.vhea_sign",
     "vm.blank_adv",
+    "vm.vadv",
     "vm.tsb",
     "pu.v_wire",
     "pu.v_gen",
@@ -200,8 +201,8 @@ def _char_highlighted_by_item(
         return "vhal" in feats or any(c in "、。，．「」『』（）《》〈〉【】〔〕｛｝［］“”‘’" for c in ch)
     if highlight_item_id == "gp.vkrn":
         return "vkrn" in feats or any(c in "、。，．「」『』（）！？：；・" for c in ch)
-    if highlight_item_id in ("gp.vpal", "vm.tsb"):
-        return all(_is_cjk_or_kana_char(c) for c in ch)
+    if highlight_item_id in ("gp.vpal", "vm.tsb", "vm.vadv"):
+        return all(_is_cjk_or_kana_char(c) for c in ch) or (highlight_item_id == "vm.vadv" and bool(feats or ch))
     if highlight_item_id == "vm.blank_adv":
         return any(c in ("\u3000", " ") for c in ch)
     return is_new or bool(feats)

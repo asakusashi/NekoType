@@ -193,6 +193,151 @@ class VmVheaSignItem(RepairItem):
         return "vhea 正负号原本已符合规范，未发生改动 ✓"
 
 
+def _is_fullwidth_cjk_cp(cp: int) -> bool:
+    return (
+        0x3000 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFE10 <= cp <= 0xFE6F
+        or 0xFF01 <= cp <= 0xFF60
+        or 0x2010 <= cp <= 0x203B
+        or 0x2500 <= cp <= 0x257F
+    )
+
+
+class VmVadvItem(RepairItem):
+    id = "vm.vadv"
+    group = "竖排度量"
+    title = "统一全角竖排步进（advanceHeight）"
+    what = "将异常偏小、为 0 或偏大的全角汉字/假名/全角标点竖排高度统一校正为 1-em（UPEM），并修剪超限极值"
+    why = "部分字体存在半数汉字 advanceHeight=0、半数=1200 或冒号/问号步进过小（如 359/738），导致竖排字距忽松忽紧或相互挤压"
+    risk = "中"
+    sample_text = "「你好，世界。」他说：真的吗？！"
+    defaults = {
+        "standard": {"enabled": False, "mode": "fullwidth_to_upem", "target_adv": 0},
+        "handwriting": {"enabled": False, "mode": "fullwidth_to_upem", "target_adv": 0},
+    }
+
+    def _fullwidth_glyphs(self, font: TTFont) -> set[str]:
+        upem = float(font["head"].unitsPerEm)
+        cmap = font.getBestCmap() or {}
+        hmtx = font["hmtx"].metrics
+        fw: set[str] = set()
+        for cp, gn in cmap.items():
+            if _is_fullwidth_cjk_cp(cp):
+                aw = float(hmtx.get(gn, (0, 0))[0])
+                if aw >= 0.85 * upem:
+                    fw.add(gn)
+        return fw
+
+    def _target_adv_map(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> dict[str, int]:
+        if "vmtx" not in font:
+            return {}
+        upem = int(font["head"].unitsPerEm)
+        target = int(cfg.get("target_adv") or 0) or upem
+        mode = str(cfg.get("mode", "fullwidth_to_upem"))
+        vm = font["vmtx"].metrics
+        headers = ctx.font_cache.get("glyf_headers")
+        if headers is None:
+            headers = _fast_scan_glyf_headers(font)
+            ctx.font_cache["glyf_headers"] = headers
+
+        fw = self._fullwidth_glyphs(font)
+        out: dict[str, int] = {}
+        lo_fw = int(round(upem * 0.85))
+        hi_fw = int(round(upem * 1.15))
+        hi_outlier = int(round(upem * 1.6))
+
+        for gn in font.getGlyphOrder():
+            old_adv, _tsb = vm.get(gn, (upem, 0))
+            has_ink, _ym = headers.get(gn, (False, None))
+            is_fw = gn in fw
+            if mode == "only_abnormal":
+                if old_adv <= 0 and has_ink:
+                    out[gn] = target
+                elif is_fw and (old_adv < lo_fw or old_adv > hi_fw):
+                    out[gn] = target
+                elif old_adv > hi_outlier:
+                    out[gn] = upem
+            else:
+                if is_fw:
+                    if old_adv != target:
+                        out[gn] = target
+                elif has_ink and old_adv <= 0:
+                    out[gn] = upem
+                elif old_adv > hi_outlier:
+                    out[gn] = upem
+        return out
+
+    def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
+        if "vmtx" not in font:
+            return Finding(False, False, 0, "暂无 vmtx 表（需先补建竖排度量表）")
+        upem = int(font["head"].unitsPerEm)
+        vm = font["vmtx"].metrics
+        fw = self._fullwidth_glyphs(font)
+        headers = _fast_scan_glyf_headers(font)
+        zero_cnt = 0
+        mismatch_fw = 0
+        outlier_cnt = 0
+        lo_fw = int(round(upem * 0.85))
+        hi_fw = int(round(upem * 1.15))
+        hi_outlier = int(round(upem * 1.6))
+
+        for gn in font.getGlyphOrder():
+            old_adv, _tsb = vm.get(gn, (upem, 0))
+            has_ink, _ym = headers.get(gn, (False, None))
+            if has_ink and old_adv <= 0:
+                zero_cnt += 1
+            elif gn in fw and (old_adv < lo_fw or old_adv > hi_fw):
+                mismatch_fw += 1
+            elif old_adv > hi_outlier:
+                outlier_cnt += 1
+
+        total_bad = zero_cnt + mismatch_fw + outlier_cnt
+        need = total_bad > 5
+        parts = []
+        if zero_cnt:
+            parts.append(f"{zero_cnt} 个为 0")
+        if mismatch_fw:
+            parts.append(f"{mismatch_fw} 个全角步进偏离 {upem}u")
+        if outlier_cnt:
+            parts.append(f"{outlier_cnt} 个超大极值")
+        summary = (
+            f"检测到 {total_bad} 个字形竖排步进异常（{'、'.join(parts)}）"
+            if total_bad > 0
+            else f"全角字形竖排步进已统一为 {upem}u"
+        )
+        return Finding(need_fix=need, already_exists=not need, count=total_bad, summary=summary)
+
+    def footprint(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> Footprint:
+        tmap = self._target_adv_map(font, cfg, ctx)
+        tables = {"vmtx"} | ({"vhea"} if "vhea" in font else set())
+        vhea_fields = {"numberOfVMetrics"} if "vhea" in font else set()
+        return Footprint(
+            tables=tables,
+            vhea_fields=vhea_fields,
+            allowed_vmtx_adv_glyphs=set(tmap.keys()),
+        )
+
+    def apply(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> None:
+        if "vmtx" not in font:
+            return
+        upem = int(font["head"].unitsPerEm)
+        vm = font["vmtx"].metrics
+        tmap = self._target_adv_map(font, cfg, ctx)
+        for gn, new_adv in tmap.items():
+            _old_adv, old_tsb = vm.get(gn, (upem, 0))
+            vm[gn] = (int(new_adv), int(old_tsb))
+        ctx.item_notes[self.id] = {"changed": len(tmap), "mode": cfg.get("mode", "fullwidth_to_upem")}
+
+    def explain(self, cfg: dict[str, Any], diff: dict[str, Any], ctx: RepairContext) -> str:
+        if not cfg.get("enabled", False):
+            return "已关闭 · 原有竖排步进 advanceHeight 与原字体一致 ✓"
+        cnt = ctx.item_notes.get(self.id, {}).get("changed", 0)
+        return f"vmtx：已统一校正 {cnt} 个字形的竖排步进 advanceHeight" if cnt else "竖排步进已整齐，未发生改动 ✓"
+
+
 class VmTsbItem(RepairItem):
     id = "vm.tsb"
     group = "竖排度量"

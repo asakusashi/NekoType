@@ -554,6 +554,19 @@
       return;
     }
 
+    if (id === "vm.vadv") {
+      host.innerHTML = `
+        <label class="muted-small">步进统一策略：</label>
+        <select id="rep-p-vadv-mode" class="search-input" style="margin:0;">
+          <option value="fullwidth_to_upem">统一全部全角字形为 1-em（推荐）</option>
+          <option value="only_abnormal">仅修复为 0 或严重偏离步进</option>
+        </select>
+      `;
+      $("rep-p-vadv-mode").value = cfg.mode || "fullwidth_to_upem";
+      $("rep-p-vadv-mode").addEventListener("change", (e) => applyPatch({ mode: e.target.value }));
+      return;
+    }
+
     if (id === "vm.linegap") {
       host.innerHTML = `
         <div class="slider-row">

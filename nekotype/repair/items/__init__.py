@@ -40,6 +40,7 @@ from nekotype.repair.items.vmetrics_items import (
     VmLinegapItem,
     VmRecalcItem,
     VmTsbItem,
+    VmVadvItem,
     VmVheaSignItem,
 )
 
@@ -52,6 +53,7 @@ ALL_REPAIR_ITEMS: list[RepairItem] = [
     VmCreateItem(),
     VmVheaSignItem(),
     VmBlankAdvItem(),
+    VmVadvItem(),
     VmLinegapItem(),
     VmTsbItem(),
     PuGridItem(),
