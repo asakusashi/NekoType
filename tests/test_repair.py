@@ -724,6 +724,77 @@ class TestRepairStudio(unittest.TestCase):
         self.assertEqual(vm_out[cmap[ord("：")]][0], upem)
         self.assertEqual(vm_out[cmap[ord("！")]][0], upem)
 
+    def test_pu_vgen_centers_offcenter_upright_punct_and_quote_bottom_placement(self) -> None:
+        """偏左全角正立标点（！：）竖排自动居中且不动原横排；缺 U+301F 时闭引号自动克隆移至左下。"""
+        from nekotype.shared.glyph_ops import get_glyph_bounds
+
+        orig_base = _build_repair_test_ttf(with_vmtx=True)
+        font = TTFont(io.BytesIO(orig_base), recalcTimestamp=False, recalcBBoxes=False)
+        upem = int(font["head"].unitsPerEm)
+        cmap = font.getBestCmap() or {}
+        glyf = font["glyf"]
+
+        # 把 ！ 和 ： 移到左侧偏离中线，同时把 〟 去掉只保留顶部 〞 (0x301E)
+        for ch in ("！", "："):
+            gn = cmap[ord(ch)]
+            p = _draw_rect_tt(160, 120, 280, 620)
+            pen = TTGlyphPen(None)
+            p.draw(pen)
+            glyf[gn] = pen.glyph(dropImpliedOnCurves=True)
+            glyf[gn].recalcBounds(glyf)
+            font["hmtx"].metrics[gn] = (upem, 160)
+
+        # 添加顶部 〞 (0x301E) 并移除 〟 (0x301F) 映射
+        order = list(font.getGlyphOrder())
+        p_e = _draw_rect_tt(380, 520, 600, 780)
+        pen_e = TTGlyphPen(None)
+        p_e.draw(pen_e)
+        order.append("dprime_top")
+        font.setGlyphOrder(order)
+        glyf["dprime_top"] = pen_e.glyph(dropImpliedOnCurves=True)
+        glyf["dprime_top"].recalcBounds(glyf)
+        font["hmtx"].metrics["dprime_top"] = (upem, 380)
+        font["vmtx"].metrics["dprime_top"] = (upem, 80)
+        font["maxp"].numGlyphs = len(order)
+        for sub in font["cmap"].tables:
+            sub.cmap.pop(0x301F, None)
+        add_cmap_mapping(font, 0x301E, "dprime_top")
+
+        buf = io.BytesIO()
+        font.save(buf)
+
+        proj = RepairProject(background_verify_delay=0.0)
+        proj.load_font_bytes(buf.getvalue(), "offcenter_quote.ttf")
+        proj.set_item("pu.v_gen", {"enabled": True})
+        proj.set_item("pu.quote", {"enabled": True})
+        exported, _fn, rep = proj.export_font_bytes()
+        self.assertTrue(rep["verify"]["passed"], msg=str(rep["verify"]["errors"]))
+
+        out_font = TTFont(io.BytesIO(exported))
+        out_cmap = out_font.getBestCmap() or {}
+        vmap = read_single_subst_map(out_font, "vert")
+
+        for ch in ("！", "："):
+            bg = out_cmap[ord(ch)]
+            self.assertIn(bg, vmap)
+            ob = get_glyph_bounds(out_font, bg)
+            vb = get_glyph_bounds(out_font, vmap[bg])
+            self.assertIsNotNone(ob)
+            self.assertIsNotNone(vb)
+            # 原横排不动（仍在左侧 ~220），竖排副本居中在 ~500
+            self.assertLess((ob[0] + ob[2]) / 2.0, 300.0)
+            self.assertAlmostEqual((vb[0] + vb[2]) / 2.0, 0.5 * upem, delta=2.0)
+
+        # 闭引号 ” 映射到移至左下角的新字形，开引号 “ 映射到右上角
+        q_open_v = vmap[out_cmap[ord("“")]]
+        q_close_v = vmap[out_cmap[ord("”")]]
+        bo = get_glyph_bounds(out_font, q_open_v)
+        bc = get_glyph_bounds(out_font, q_close_v)
+        self.assertGreater((bo[0] + bo[2]) / 2.0, 0.6 * upem)
+        self.assertGreater((bo[1] + bo[3]) / 2.0, 0.5 * upem)
+        self.assertLess((bc[0] + bc[2]) / 2.0, 0.4 * upem)
+        self.assertLess((bc[1] + bc[3]) / 2.0, 0.4 * upem)
+
 
 if __name__ == "__main__":
     unittest.main()

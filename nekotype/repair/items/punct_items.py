@@ -32,6 +32,29 @@ from nekotype.shared.glyph_ops import (
 
 VERT_NAME_SUFFIXES = (".vert", "_vert", ".vrt2")
 EXCLUDE_CHINESE_FE = {0xFE13, 0xFE14, 0xFE15, 0xFE16}
+UPRIGHT_CENTER_PUNCT = ("！", "？", "：", "；", "・")
+
+
+def _needs_upright_vert_center(
+    font: TTFont,
+    ch: str,
+    bg: str,
+    orig_vert: dict[str, str],
+    tol: float,
+) -> tuple[bool, float]:
+    """判断全角正立标点（！？：；・）在原字体中是否严重偏离中线，需生成居中竖排副本。"""
+    if ch not in UPRIGHT_CENTER_PUNCT or bg in orig_vert:
+        return False, 0.0
+    upem = float(font["head"].unitsPerEm)
+    aw = float(font["hmtx"].metrics.get(bg, (0, 0))[0])
+    if aw < 0.85 * upem:
+        return False, 0.0
+    b = get_glyph_bounds(font, bg)
+    if not b:
+        return False, 0.0
+    cx = (b[0] + b[2]) / 2.0
+    dx = 0.5 * upem - cx
+    return abs(dx) > tol, dx
 
 
 def _find_existing_vert(
@@ -256,22 +279,37 @@ class PuVGenItem(RepairItem):
     def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
         orig_vert = read_single_subst_map(font, "vert")
         cmap = font.getBestCmap() or {}
+        upem = float(font["head"].unitsPerEm)
+        tol = 80.0 * (upem / 1000.0)
         missing: list[str] = []
+        offcenter: list[str] = []
         for ch, meta in ruler.get("punctuation", {}).items():
-            if meta.get("v_action", "keep") in ("keep", "quote_to_prime"):
-                continue
+            v_action = meta.get("v_action", "keep")
             bg = cmap.get(ord(ch))
             if not bg or not get_glyph_bounds(font, bg):
+                continue
+            if v_action == "keep":
+                need_c, _dx = _needs_upright_vert_center(font, ch, bg, orig_vert, tol)
+                if need_c:
+                    offcenter.append(ch)
+                continue
+            if v_action == "quote_to_prime":
                 continue
             vg, _src = _find_existing_vert(font, bg, meta, orig_vert)
             if vg is None:
                 missing.append(ch)
+        all_chars = missing + offcenter
+        parts = []
+        if missing:
+            parts.append(f"缺少 {len(missing)} 个竖排标点形")
+        if offcenter:
+            parts.append(f"{len(offcenter)} 个正立标点（{''.join(offcenter)}）偏离竖排中线")
         return Finding(
-            need_fix=len(missing) > 0,
-            already_exists=len(missing) == 0,
-            count=len(missing),
-            summary=f"缺少 {len(missing)} 个竖排标点形" if missing else "常用标点均已有竖排字形",
-            affected_chars=missing,
+            need_fix=len(all_chars) > 0,
+            already_exists=len(all_chars) == 0,
+            count=len(all_chars),
+            summary="；".join(parts) if parts else "常用标点均已有居中竖排字形",
+            affected_chars=all_chars,
         )
 
     def footprint(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> Footprint:
@@ -290,17 +328,40 @@ class PuVGenItem(RepairItem):
         chars_cfg: dict[str, bool] = cfg.get("chars", {}) or {}
         upem = float(font["head"].unitsPerEm)
         em_bottom = ctx.vert_origin_y - upem
+        tol = ctx.tolerance_1000 * (upem / 1000.0)
         generated: list[str] = []
 
         for ch, meta in ctx.ruler.get("punctuation", {}).items():
             if ch in chars_cfg and not chars_cfg[ch]:
                 continue
             v_action = meta.get("v_action", "keep")
-            if v_action in ("keep", "quote_to_prime"):
+            if v_action == "quote_to_prime":
                 continue
             bg = cmap.get(ord(ch))
             if not bg or bg in ctx.vert_map:
                 continue
+
+            if v_action == "keep":
+                need_c, dx = _needs_upright_vert_center(font, ch, bg, orig_vert, tol)
+                if not need_c:
+                    continue
+                p = glyph_to_path(font, bg)
+                if len(p) == 0:
+                    continue
+                p = translate_path(p, dx, 0.0)
+                cp = ord(ch)
+                new_gn = unique_glyph_name(font, f"nk_u{cp:04X}.vert")
+                actual_gn = write_glyph_path(font, new_gn, p, donor_glyph_name=bg, advance_width=int(round(upem)))
+                if "vmtx" in font:
+                    pb_new = get_path_bounds(p)
+                    tsb = int(round(ctx.vert_origin_y - pb_new[3])) if pb_new else 0
+                    font["vmtx"].metrics[actual_gn] = (int(round(upem)), tsb)
+                ctx.vert_map[bg] = actual_gn
+                ctx.added_glyphs.append(actual_gn)
+                ctx.added_glyph_meta.append({"glyph": actual_gn, "label": f"U+{cp:04X}「{ch}」", "purpose": "竖排中线居中"})
+                generated.append(ch)
+                continue
+
             vg, _ = _find_existing_vert(font, bg, meta, orig_vert)
             if vg is not None:
                 continue
@@ -326,7 +387,11 @@ class PuVGenItem(RepairItem):
 
             cp = ord(ch)
             new_gn = unique_glyph_name(font, f"nk_u{cp:04X}.vert")
-            actual_gn = write_glyph_path(font, new_gn, p, donor_glyph_name=bg)
+            actual_gn = write_glyph_path(font, new_gn, p, donor_glyph_name=bg, advance_width=int(round(upem)))
+            if "vmtx" in font:
+                pb_new = get_path_bounds(p)
+                tsb = int(round(ctx.vert_origin_y - pb_new[3])) if pb_new else 0
+                font["vmtx"].metrics[actual_gn] = (int(round(upem)), tsb)
             ctx.vert_map[bg] = actual_gn
             ctx.added_glyphs.append(actual_gn)
             ctx.added_glyph_meta.append({"glyph": actual_gn, "label": f"U+{cp:04X}「{ch}」", "purpose": "缺失竖排标点"})
@@ -364,14 +429,47 @@ class PuQuoteItem(RepairItem):
             summary="字体已包含 〝 〟 字形，可挂入 vert 替换" if has_primes else "字体缺少 〝 〟 字形",
         )
 
+    def _quote_needs_vert_clone(self, font: TTFont, ruler: dict[str, Any], qch: str, src_cp: int, src_g: str, vert_origin_y: float) -> bool:
+        upem = float(font["head"].unitsPerEm)
+        em_bottom = vert_origin_y - upem
+        b = get_glyph_bounds(font, src_g)
+        tgt = get_target_center(ruler, qch, mode="v")
+        if not b or not tgt:
+            return False
+        if qch in ("”", "’") and src_cp == 0x301E:
+            return True
+        cx = (b[0] + b[2]) / 2.0
+        cy = (b[1] + b[3]) / 2.0
+        tx = tgt[0] * upem
+        ty = em_bottom + tgt[1] * upem
+        return abs(cx - tx) > 0.12 * upem or abs(cy - ty) > 0.12 * upem
+
     def footprint(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> Footprint:
+        cmap = font.getBestCmap() or {}
+        need_clone = False
+        pairs = (
+            ("“", (0x301D,)),
+            ("”", (0x301F, 0x301E)),
+        )
+        for qch, targets in pairs:
+            for tcp in targets:
+                tg = cmap.get(tcp)
+                if tg and get_glyph_bounds(font, tg):
+                    if self._quote_needs_vert_clone(font, ctx.ruler, qch, tcp, tg, ctx.vert_origin_y):
+                        need_clone = True
+                    break
         fp = Footprint(tables={"GSUB"})
         if "GSUB" not in font:
             fp.may_add_tables.add("GSUB")
+        if need_clone:
+            fp.allow_new_glyphs = True
+            fp.tables |= {"hmtx", "vmtx", "glyf" if "glyf" in font else "CFF "}
         return fp
 
     def apply(self, font: TTFont, cfg: dict[str, Any], ctx: RepairContext) -> None:
         cmap = font.getBestCmap() or {}
+        upem = float(font["head"].unitsPerEm)
+        em_bottom = ctx.vert_origin_y - upem
         pairs = (
             ("“", (0x301D,)),
             ("‘", (0x301D,)),
@@ -379,6 +477,7 @@ class PuQuoteItem(RepairItem):
             ("’", (0x301F, 0x301E)),
         )
         wired: list[str] = []
+        cloned_cache: dict[str, str] = {}
         for qch, targets in pairs:
             bg = cmap.get(ord(qch))
             if not bg:
@@ -386,10 +485,35 @@ class PuQuoteItem(RepairItem):
             for tcp in targets:
                 tg = cmap.get(tcp)
                 if tg and get_glyph_bounds(font, tg):
-                    ctx.vert_map[bg] = tg
+                    role_key = "open" if qch in ("“", "‘") else "close"
+                    if role_key in cloned_cache:
+                        ctx.vert_map[bg] = cloned_cache[role_key]
+                        wired.append(qch)
+                        break
+                    if self._quote_needs_vert_clone(font, ctx.ruler, qch, tcp, tg, ctx.vert_origin_y):
+                        p = glyph_to_path(font, tg)
+                        pb = get_path_bounds(p)
+                        tgt = get_target_center(ctx.ruler, qch, mode="v")
+                        if pb and tgt:
+                            cx = (pb[0] + pb[2]) / 2.0
+                            cy = (pb[1] + pb[3]) / 2.0
+                            p = translate_path(p, tgt[0] * upem - cx, (em_bottom + tgt[1] * upem) - cy)
+                        tag_cp = 0x301D if role_key == "open" else 0x301F
+                        new_gn = unique_glyph_name(font, f"nk_u{tag_cp:04X}.vert")
+                        actual = write_glyph_path(font, new_gn, p, donor_glyph_name=tg, advance_width=int(round(upem)))
+                        if "vmtx" in font:
+                            pb2 = get_path_bounds(p)
+                            tsb = int(round(ctx.vert_origin_y - pb2[3])) if pb2 else 0
+                            font["vmtx"].metrics[actual] = (int(round(upem)), tsb)
+                        ctx.added_glyphs.append(actual)
+                        ctx.added_glyph_meta.append({"glyph": actual, "label": f"U+{tag_cp:04X}「{qch}」", "purpose": "竖排双撇引号"})
+                        cloned_cache[role_key] = actual
+                        ctx.vert_map[bg] = actual
+                    else:
+                        ctx.vert_map[bg] = tg
                     wired.append(qch)
                     break
-        ctx.item_notes[self.id] = {"wired": wired}
+        ctx.item_notes[self.id] = {"wired": wired, "cloned": list(cloned_cache.values())}
 
     def explain(self, cfg: dict[str, Any], diff: dict[str, Any], ctx: RepairContext) -> str:
         if not cfg.get("enabled", False):
