@@ -1236,7 +1236,7 @@
     $("rep-diagnose").onclick = () => {
       const st = state.appState;
       const el = $("rep-summary");
-      el.value = JSON.stringify({app:"NekoType 0.4.0",format:st.font_info.font_format,
+      el.value = JSON.stringify({app:"NekoType 0.4.1",format:st.font_info.font_format,
         profile:st.profile, verification:st.verify_status,
         enabled:st.items.filter(i=>i.config.enabled).map(i=>i.id),
         findings:st.items.filter(i=>i.finding.need_fix).map(i=>[i.id,i.finding.count])}) +

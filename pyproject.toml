@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nekotype"
-version = "0.4.0"
+version = "0.4.1"
 description = "野猫字台（NekoType）— 拼字台 × 修字台，最小侵入 TTF/OTF 补缺字与 OpenType 竖排修复工具（咲良田的野猫汉化组制作）"
 readme = "README.md"
 requires-python = ">=3.11"
