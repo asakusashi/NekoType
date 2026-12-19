@@ -550,3 +550,12 @@
     grid-template-columns: 310px 1fr 300px;
   }
 }
+
+.rep-workspace.guided { grid-template-columns: 330px minmax(0, 1fr); }
+.guided #rep-groups-container, .guided > aside:last-child, .guided .advanced-only,
+.guided #rep-style-reason, .guided #rep-style-changed-msg,
+.rep-workspace:not(.guided) #rep-guide { display:none !important; }
+#rep-guide { display:grid; gap:9px; }
+#rep-guide button { justify-content:space-between; white-space:normal; text-align:left; }
+#rep-guide small { line-height:1.5; }
+#rep-summary { min-height:115px; width:100%; }

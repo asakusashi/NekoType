@@ -150,7 +150,12 @@
             renderBottomReport();
             scheduleVerifyPoll(latest);
           }
-        } catch {}
+        } catch {
+          if (state.appState?.version !== st.version) return;
+          const retry = (st.retry || 0) + 1;
+          if (retry <= 3) scheduleVerifyPoll({...st, retry});
+          else setStatus("暂未收到核验结果，请点报告重新检查。修改仍保留。", true);
+        }
       }, 500);
     }
   }
@@ -212,6 +217,7 @@
 
   // P9 局部刷新协调器：只更新变化区域，避免打断右栏输入焦点与滚动
   function onStateUpdated(st, opts = {}) {
+    $("rep-summary").classList.add("hidden");
     state.appState = st;
     const loaded = Boolean(st && st.loaded);
     $("rep-empty-view").classList.toggle("hidden", loaded);
@@ -276,8 +282,58 @@
     return 1; // 可选
   }
 
+  function renderGuide(st) {
+    const hand = st.profile === "handwriting";
+    const options = hand ? [
+      ["vm.create","无法正常竖排 · 补建字距"],
+      ["vm.blank_adv","空格挤在一起"],
+      ["vm.vadv","字距忽松忽紧 · 仅修异常"],
+      ["pu.v_wire","标点或线条没转向"],
+      ["pu.v_gen","缺少竖排标点形"],
+      ["pu.quote","引号位置不合适"]
+    ] : [
+      ["lg.exclaim","叹问连字　！？　！！"],
+      ["lg.dash","连接破折号　——"],
+      ["lg.ellipsis","均匀省略号　……"],
+      ["lg.wave","连接波浪线　～～"],
+      ["pu.v_wire","接入已有竖排标点"],
+      ["pu.v_gen","补竖排标点"],
+      ["pu.quote","竖排弯引号"]
+    ];
+    const guide = $("rep-guide");
+    guide.innerHTML = hand ? "<b>哪里看着不对？</b>" : "<b>你想加什么效果？</b>";
+    const enabled = st.items.filter(it => it.config.enabled);
+    const note = document.createElement("small");
+    note.textContent = enabled.length ? "已开启：" + enabled.map(it => it.title).join("、") :
+      "选一项试修，重复点击取消。修改影响整份副本，原字体不变。";
+    guide.appendChild(note);
+    let count = 0;
+    for (const [id, label] of options) {
+      const item = st.items.find(it => it.id === id);
+      if (!item || (!item.config.enabled && !item.finding.need_fix)) continue;
+      count++;
+      const btn = document.createElement("button");
+      btn.className = "btn " + (item.config.enabled ? "btn-primary" : "btn-secondary");
+      btn.textContent = (item.config.enabled ? "✓ " : "+ ") + label;
+      btn.disabled = state.pendingItems.size > 0;
+      btn.onclick = () => {
+        selectItem(id);
+        const patch = { enabled: !item.config.enabled };
+        if (id === "vm.vadv" && patch.enabled) patch.mode = "only_abnormal";
+        toggleOrPatchItem(id, patch, false, {rebuildDetail:true});
+      };
+      guide.appendChild(btn);
+      const info = document.createElement("small");
+      info.className = "muted-small";
+      info.textContent = item.finding.summary + (id === "pu.v_wire" ? " " + (item.finding.affected_chars || []).join("") : "");
+      guide.appendChild(info);
+    }
+    if (!count) guide.appendChild(document.createTextNode("暂未检测到需要处理的项目。若 PS 效果不同，请先核对字体版本与排版设置。"));
+  }
+
   function renderLeftColumn() {
     const st = state.appState;
+    renderGuide(st);
     const sty = st.style_info || {};
     const prof = st.profile || "standard";
 
@@ -1011,6 +1067,7 @@
   async function openRecommendedModal() {
     try {
       const data = await api("/api/repair/recommended-plan");
+      $("rep-btn-rec-confirm").textContent = "确认开启";
       const plan = data.plan || [];
       const body = $("rep-rec-modal-body");
       if (!plan.length) {
@@ -1172,6 +1229,23 @@
       $("rep-autosave-banner").classList.add("hidden");
     });
 
+    $("rep-mode").onclick = () => {
+      const guided = $("rep-workspace-view").classList.toggle("guided");
+      $("rep-mode").textContent = guided ? "高级选项" : "返回简易模式";
+    };
+    $("rep-diagnose").onclick = () => {
+      const st = state.appState;
+      const el = $("rep-summary");
+      el.value = JSON.stringify({app:"NekoType 0.4.0",format:st.font_info.font_format,
+        profile:st.profile, verification:st.verify_status,
+        enabled:st.items.filter(i=>i.config.enabled).map(i=>i.id),
+        findings:st.items.filter(i=>i.finding.need_fix).map(i=>[i.id,i.finding.count])}) +
+        "\n请区分字体、字符及 PS 设置问题，给最小修复和撤销方法。";
+      el.classList.remove("hidden");
+      el.select();
+      setStatus("摘要已选中，可复制。请自行补充症状，未上传任何内容。");
+    };
+
     // U10 切换风格模板并展示参数差异
     const switchProfile = async (prof) => {
       const st = await postJson("/api/repair/profile", { profile: prof });
@@ -1205,10 +1279,40 @@
     $("rep-btn-rec-confirm").addEventListener("click", async () => {
       const checked = Array.from(document.querySelectorAll("#rep-rec-modal-body input[type='checkbox']:checked"))
         .map((el) => el.dataset.recId);
+      const extra = new Set();
+      function includeDeps(id) {
+        const item = state.appState.items.find(it => it.id === id);
+        for (const dep of item.requires) {
+          if (!checked.includes(dep) && !extra.has(dep) &&
+              !state.appState.items.find(it => it.id === dep).config.enabled) {
+            extra.add(dep);
+            includeDeps(dep);
+          }
+        }
+      }
+      checked.forEach(includeDeps);
+      if (extra.size) {
+        for (const id of extra) {
+          let input = document.querySelector('[data-rec-id="' + id + '"]');
+          if (!input) {
+            const row = document.createElement("label");
+            row.className = "rep-rec-row";
+            input = document.createElement("input");
+            input.type = "checkbox";
+            input.dataset.recId = id;
+            row.append(input, document.createTextNode("前置项 · " + state.appState.items.find(it=>it.id===id).title));
+            $("rep-rec-modal-body").prepend(row);
+          }
+          input.checked = true;
+          input.parentElement.scrollIntoView({block:"nearest"});
+        }
+        $("rep-btn-rec-confirm").textContent = "已补选 " + extra.size + " 个前置项，再次确认";
+        return;
+      }
       $("rep-modal-recommend").classList.add("hidden");
       const st = await postJson("/api/repair/apply-recommended", { selected_ids: checked });
       onStateUpdated(st, { rebuildDetail: true });
-      setStatus(`已开启已确认的 ${checked.length} 个推荐项`);
+      setStatus("当前共开启 " + st.items.filter(i => i.config.enabled).length + " 项（含前置项）");
     });
 
     $("rep-btn-reset-all").addEventListener("click", async () => {
@@ -1326,7 +1430,7 @@
         if (!$("rep-btn-export-font").disabled) doExportFont();
         return;
       }
-      if (inInput) return;
+      if (inInput || $("rep-workspace-view").classList.contains("guided")) return;
 
       const visibleOrder = Array.from(document.querySelectorAll("#rep-groups-container .rep-item-row"))
         .map((el) => el.dataset.itemId)

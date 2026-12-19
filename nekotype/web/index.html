@@ -22,7 +22,7 @@
       <div class="shell-brand">
         <div class="shell-badge">猫</div>
         <div>
-          <div class="shell-title">野猫字台 <small>NekoType 0.3.0</small></div>
+          <div class="shell-title">野猫字台 <small>NekoType 0.4.0</small></div>
           <div class="shell-sub">拼字台 × 修字台 · 最小侵入字体桌面工具</div>
         </div>
       </div>
@@ -427,35 +427,39 @@
           </div>
         </main>
 
-        <main id="rep-workspace-view" class="rep-workspace hidden">
+        <main id="rep-workspace-view" class="rep-workspace guided hidden">
           <!-- 左栏：体检与开关列表 -->
           <aside class="rep-col">
             <section class="rep-card">
               <div class="rep-card-head">
-                <h3>风格体检与推荐</h3>
+                <h3>选择任务</h3>
                 <span id="rep-style-badge" class="pill pill-ok">-</span>
               </div>
               <div class="rep-style-box">
                 <div id="rep-style-reason" class="rep-style-reason">-</div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-                  <span class="muted-small">参数推荐模板：</span>
+                  <span class="muted-small">使用场景</span>
                   <div class="seg-group">
-                    <button id="rep-prof-standard" class="seg-btn active">标准字体</button>
-                    <button id="rep-prof-handwriting" class="seg-btn">手写字体</button>
+                    <button id="rep-prof-standard" class="seg-btn active">普通字体增强</button>
+                    <button id="rep-prof-handwriting" class="seg-btn">手写竖排</button>
                   </div>
                 </div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div class="advanced-only" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
                   <label class="muted-small" for="rep-tolerance-input" title="判断位置偏离是否需要修复的容差（以 1000 UPEM 为基准，回车提交）">全局偏离容差 (u)：</label>
                   <input id="rep-tolerance-input" class="num-input" type="number" min="0" max="300" step="5" value="20" style="width:74px;" />
                 </div>
                 <div id="rep-style-changed-msg" class="rep-style-changed hidden"></div>
                 <div class="rep-rec-actions">
-                  <button id="rep-btn-apply-rec" class="btn btn-primary btn-sm">采用推荐设置</button>
+                  <button id="rep-mode" class="btn btn-secondary btn-sm">高级选项</button>
+                  <button id="rep-btn-apply-rec" class="btn btn-primary btn-sm advanced-only">采用推荐设置</button>
                   <button id="rep-btn-reset-all" class="btn btn-ghost btn-sm">全部恢复关闭</button>
                 </div>
               </div>
             </section>
 
+            <section id="rep-guide" class="rep-card"></section>
+            <button id="rep-diagnose" class="btn btn-secondary btn-sm">生成 AI 求助摘要</button>
+            <textarea id="rep-summary" class="hidden" rows="6" readonly></textarea>
             <div id="rep-groups-container" class="rep-groups-wrap"></div>
           </aside>
 
@@ -465,7 +469,7 @@
               <div class="rep-card-head" style="margin-bottom:0;">
                 <div>
                   <h3>简易排版对比预览（修前 vs 修后）</h3>
-                  <span class="muted-small">导出前仍由硬核验逐表校对 · 选中左侧项自动切例句并高亮影响字</span>
+                  <span class="muted-small">内部模拟 · 连字需软件支持，导出副本后请在 PS 用同一句复查</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;">
                   <label class="toggle-chip" title="仅应用当前选中的这一项及其必要依赖来做对比预览">

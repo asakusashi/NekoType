@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
 PyInstaller 跨平台打包配置（macOS .app / Windows 免安装单目录可执行包）
-野猫字台（NekoType v0.3.0）— 拼字台 × 修字台
+野猫字台（NekoType v0.4.0）— 拼字台 × 修字台
 """
 import sys
 from pathlib import Path
@@ -118,8 +118,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleDisplayName": "野猫字台",
             "CFBundleName": "NekoType",
-            "CFBundleShortVersionString": "0.3.0",
-            "CFBundleVersion": "0.3.0",
+            "CFBundleShortVersionString": "0.4.0",
+            "CFBundleVersion": "0.4.0",
             "NSHighResolutionCapable": True,
             "CFBundleDocumentTypes": [
                 {

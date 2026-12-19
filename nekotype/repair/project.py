@@ -63,7 +63,6 @@ SAFE_RECOMMENDED_IDS: tuple[str, ...] = (
     "pu.kana",
     "gp.vhal",
     "gp.vkrn",
-    "ot.drop_aat",
     "lg.exclaim",
     "lg.wave",
 )
@@ -455,6 +454,7 @@ class RepairProject:
         snap = {
             "recipe": copy.deepcopy(self.recipe),
             "touched": {k: set(v) for k, v in self._touched_params.items()},
+            "dirty": self._dirty_unsaved,
         }
         self._undo_stack.append(snap)
         if len(self._undo_stack) > 50:
@@ -622,6 +622,17 @@ class RepairProject:
             self._run_fast_build_and_schedule_verify_locked()
             return self.get_state()
 
+    @staticmethod
+    def _dependencies(item_id: str) -> list[str]:
+        result = []
+        def visit(key: str) -> None:
+            for dep in REPAIR_ITEM_MAP[key].requires:
+                if dep not in result:
+                    result.append(dep)
+                    visit(dep)
+        visit(item_id)
+        return result
+
     def get_recommended_plan(self) -> list[dict[str, Any]]:
         """U11: 返回逐项可勾选的推荐清单（含推荐理由，不直接修改工程开关）。"""
         with self._lock:
@@ -656,19 +667,15 @@ class RepairProject:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("请先打开字体文件。")
+            ids = selected_ids if selected_ids is not None else [i["id"] for i in self.get_recommended_plan()]
+            if not ids:
+                return self.get_state()
+            if any(key not in REPAIR_ITEM_MAP for key in ids):
+                raise ValueError("存在未知选项，请重新选择")
             self._push_undo_snapshot()
-            items_cfg = self.recipe["items"]
-
-            if selected_ids is not None:
-                valid = set(selected_ids)
-                for item in ALL_REPAIR_ITEMS:
-                    if item.id in valid:
-                        for dep in item.requires:
-                            items_cfg.setdefault(dep, {})["enabled"] = True
-                        items_cfg.setdefault(item.id, {})["enabled"] = True
-            else:
-                for entry in self.get_recommended_plan():
-                    items_cfg.setdefault(entry["id"], {})["enabled"] = True
+            for key in ids:
+                for dep in [key, *self._dependencies(key)]:
+                    self.recipe["items"][dep]["enabled"] = True
 
             self._invalidate_cache(mark_dirty=True)
             self._run_fast_build_and_schedule_verify_locked()
@@ -702,7 +709,7 @@ class RepairProject:
 
             items_cfg = self.recipe["items"]
             if patch.get("enabled") is True and item.requires:
-                missing = [dep for dep in item.requires if not items_cfg.get(dep, {}).get("enabled", False)]
+                missing = [dep for dep in self._dependencies(item_id) if not items_cfg.get(dep, {}).get("enabled", False)]
                 if missing and not auto_enable_deps:
                     return {
                         "ok": False,
@@ -714,7 +721,7 @@ class RepairProject:
 
             self._push_undo_snapshot()
             if patch.get("enabled") is True and item.requires and auto_enable_deps:
-                for dep in item.requires:
+                for dep in self._dependencies(item_id):
                     items_cfg.setdefault(dep, {})["enabled"] = True
 
             cur_cfg = items_cfg.setdefault(item_id, {"enabled": False})
@@ -927,7 +934,18 @@ class RepairProject:
         self._last_build_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def _run_fast_build_and_schedule_verify_locked(self) -> None:
-        self._run_fast_build_locked()
+        try:
+            self._run_fast_build_locked()
+        except Exception:
+            if self._undo_stack:
+                previous = self._undo_stack.pop()
+                self.recipe = previous["recipe"]
+                self._touched_params = previous["touched"]
+                self._dirty_unsaved = previous.get("dirty", self.has_any_enabled())
+                self._invalidate_cache(mark_dirty=False)
+                self._run_fast_build_locked()
+                self._ensure_full_verified_locked()
+            raise
         if not self.has_any_enabled():
             return
         if self.background_verify_delay <= 0:
@@ -1049,7 +1067,6 @@ class RepairProject:
             stem = src_path.stem or "repaired"
             ext = ".otf" if self.font_info.get("font_format") == "otf" else ".ttf"
             out_name = f"{stem}_整修{ext}" if self.has_any_enabled() else f"{stem}{ext}"
-            self._dirty_unsaved = False
             return self._cached_bytes, out_name, self._cached_report
 
     def export_recipe_json(self) -> str:
@@ -1073,6 +1090,11 @@ class RepairProject:
                 for item_id, cfg in in_items.items():
                     if item_id in base["items"] and isinstance(cfg, dict):
                         base["items"][item_id].update(copy.deepcopy(cfg))
+            for key, cfg in base["items"].items():
+                if cfg.get("enabled"):
+                    missing = [d for d in self._dependencies(key) if not base["items"][d].get("enabled")]
+                    if missing:
+                        raise ValueError("配方缺少前置项：" + "、".join(missing))
             self.recipe = base
             self._invalidate_cache(mark_dirty=True)
             self._run_fast_build_and_schedule_verify_locked()
