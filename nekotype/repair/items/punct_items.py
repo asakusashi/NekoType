@@ -247,6 +247,8 @@ class PuVWireItem(RepairItem):
         cmap = font.getBestCmap() or {}
         wired: list[str] = []
         for ch, meta in ctx.ruler.get("punctuation", {}).items():
+            if cfg.get("only_chars") and ch not in cfg["only_chars"]:
+                continue
             bg = cmap.get(ord(ch))
             if not bg:
                 continue
@@ -332,6 +334,8 @@ class PuVGenItem(RepairItem):
         generated: list[str] = []
 
         for ch, meta in ctx.ruler.get("punctuation", {}).items():
+            if cfg.get("only_chars") and ch not in cfg["only_chars"]:
+                continue
             if ch in chars_cfg and not chars_cfg[ch]:
                 continue
             v_action = meta.get("v_action", "keep")

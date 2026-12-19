@@ -127,6 +127,8 @@ class LgExclaimItem(RepairItem):
         generated: list[str] = []
         skipped_existing: list[str] = []
         for idx, combo in enumerate(combos):
+            if "？" in combo and not q_g:
+                continue
             seq = tuple(ex_g if ch == "！" else (q_g or ex_g) for ch in combo)
             if seq in existing_dlig or seq in existing_liga or seq in ctx.dlig_map or seq in ctx.dlig_also_liga_map:
                 skipped_existing.append(combo)

@@ -10,7 +10,7 @@ from pathlib import Path
 
 APP_NAME = "野猫字台"
 APP_EN_NAME = "NekoType"
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.5.0"
 APP_CREDIT = "咲良田的野猫汉化组制作"
 APP_TAGLINE = "拼字台 × 修字台 · 最小侵入字体桌面工具"
 

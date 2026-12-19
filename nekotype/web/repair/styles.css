@@ -559,3 +559,9 @@
 #rep-guide button { justify-content:space-between; white-space:normal; text-align:left; }
 #rep-guide small { line-height:1.5; }
 #rep-summary { min-height:115px; width:100%; }
+
+#rep-guide details[open] { display: grid; gap: 8px; }
+#rep-guide details > * { display: block; margin: 6px 0; width: 100%; }
+#rep-guide summary { cursor: pointer; font-weight: 600; }
+#rep-sample { max-height: 65px; overflow: auto; word-break: break-all; }
+#rep-rename { overflow: hidden; text-overflow: ellipsis; max-width: 48%; }

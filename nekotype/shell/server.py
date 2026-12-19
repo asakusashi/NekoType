@@ -267,8 +267,8 @@ def create_server(
                         }
                         self._send_bytes(txt.encode("utf-8"), "application/json; charset=utf-8", extra_headers=hdr)
                     else:
-                        data, fname, _rep = repair_proj.export_font_bytes()
-                        ext = "otf" if repair_proj.font_info.get("font_format") == "otf" else "ttf"
+                        data, fname, _rep, _, version, _ = repair_proj.export_snapshot()
+                        ext = "otf" if fname.lower().endswith(".otf") else "ttf"
                         mime = "font/otf" if ext == "otf" else "font/ttf"
                         hdr = {
                             "Content-Disposition": (
@@ -276,7 +276,7 @@ def create_server(
                             )
                         }
                         self._send_bytes(data, mime, extra_headers=hdr)
-                        repair_proj.mark_exported()
+                        repair_proj.mark_exported(version)
 
                 else:
                     self._send_error_json(f"未知接口：{path}", HTTPStatus.NOT_FOUND)
@@ -435,6 +435,18 @@ def create_server(
                             "auto_disabled": res.get("auto_disabled", []),
                             **res["state"],
                         })
+
+                elif path == "/api/repair/favorites":
+                    self._read_json()
+                    self._send_json({"ok": True, "effects": repair_proj.favorite_effects()})
+
+                elif path == "/api/repair/recall":
+                    body = self._read_json()
+                    self._send_json({"ok": True, **repair_proj.recall_effects(body.get("effects"))})
+
+                elif path == "/api/repair/restore-verified":
+                    self._read_json()
+                    self._send_json({"ok": True, **repair_proj.restore_verified()})
 
                 elif path == "/api/repair/build":
                     body = self._read_json()

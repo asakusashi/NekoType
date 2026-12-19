@@ -23,6 +23,7 @@ from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables.DefaultTable import DefaultTable
 
 from nekotype import APP_EN_NAME, APP_VERSION
+from nekotype.shared.glyph_ops import get_glyph_bounds
 from nekotype.repair.base import RepairContext, RepairItem
 from nekotype.repair.items import (
     ALL_EXCLAIM_COMBOS,
@@ -147,6 +148,7 @@ class _PreviewFontBundle:
         self.em_bottom = self.vert_origin_y - self.upem
         self.cmap: dict[int, str] = font.getBestCmap() or {}
         self.hmtx = font["hmtx"].metrics
+        self.origins: dict[str, float] = {}
         self.vmtx = font["vmtx"].metrics if "vmtx" in font else {}
         self.vert_map = read_single_subst_map(font, "vert")
         self.salt_map = read_single_subst_map(font, "salt")
@@ -353,7 +355,16 @@ def _layout_preview_svg(
             if krn_ya:
                 tok["feats"] = [*tok["feats"], "vkrn"]
 
-        eff_vadv = max(0.25 * upem, v_adv + ya + krn_ya)
+        if gn not in bundle.origins:
+            origin = vert_origin_y
+            if "VORG" in font:
+                origin = font["VORG"][gn]
+            elif gn in vmtx:
+                bounds = get_glyph_bounds(font, gn)
+                if bounds:
+                    origin = bounds[3] + vmtx[gn][1]
+            bundle.origins[gn] = float(origin)
+        eff_vadv = max(0, v_adv + ya + krn_ya)
         gid = glyph_id_map.get(gn, -1)
         is_new = gid >= orig_glyph_count
         hl = _char_highlighted_by_item(tok["ch"], tok["feats"], is_new, highlight_item_id, ruler)
@@ -365,6 +376,7 @@ def _layout_preview_svg(
                 "d": glyph_to_svg_d(font, gn),
                 "ox": round(x_center_shift, 1),
                 "oy": round(cursor_y, 1),
+                "origin": bundle.origins[gn],
                 "yp": yp,
                 "adv": round(eff_vadv, 1),
                 "box_w": round(max(upem, aw), 1),
@@ -484,9 +496,22 @@ class RepairProject:
         with self._lock:
             return bool(self.orig_bytes and self._dirty_unsaved and self.has_any_enabled())
 
-    def mark_exported(self) -> None:
+    def mark_exported(self, version: int | None = None) -> None:
         with self._lock:
-            self._dirty_unsaved = False
+            if version is None or self._version == version:
+                self._dirty_unsaved = False
+
+    def export_snapshot(self):
+        with self._lock:
+            data, name, report = self.export_font_bytes()
+            return data, name, report, self.export_recipe_json(), self._version, self.orig_path
+
+    def restore_verified(self):
+        with self._lock:
+            if not self.orig_bytes:
+                raise ValueError("请先打开字体")
+            return self.import_recipe_json(self._verified_recipe)
+
 
     def _parse_readonly_font(self, raw_bytes: bytes) -> TTFont:
         return TTFont(io.BytesIO(raw_bytes), recalcTimestamp=False, recalcBBoxes=False)
@@ -500,36 +525,36 @@ class RepairProject:
             if "head" not in font or "hmtx" not in font or "cmap" not in font:
                 raise ValueError("无效的字体文件：缺少 head / hmtx / cmap 表。")
 
-            # 保留从未被 detect() 反编译污染的干净只读字体，供 diff_fonts / verify / 还原未改表使用
-            self._cancel_verify_timer()
-            self.orig_bytes = raw_bytes
-            self._orig_font = font
-            self._orig_glyph_count = len(font.getGlyphOrder())
-            self._font_cache = {}
-            self.file_name = file_name
-            if not file_name or file_name == "NekoDemoGothic.ttf":
-                self.orig_path = ""
-
             # 临时用独立句柄做基本元信息、风格和体检（不反编译污染 self._orig_font）
             audit_font = self._parse_readonly_font(raw_bytes)
-            self.font_info = get_font_basic_info(audit_font, file_name=file_name, font_bytes=raw_bytes)
-            sha = self.font_info.get("sha256") or hashlib.sha256(raw_bytes).hexdigest()
+            font_info = get_font_basic_info(audit_font, file_name=file_name, font_bytes=raw_bytes)
+            sha = font_info.get("sha256") or hashlib.sha256(raw_bytes).hexdigest()
 
             # P7: 命中 sha256 体检缓存时直接复用
             if sha in _FONT_AUDIT_CACHE:
                 cached_style, cached_findings = _FONT_AUDIT_CACHE[sha]
                 _FONT_AUDIT_CACHE.move_to_end(sha)
-                self.style_info = copy.deepcopy(cached_style)
-                self.findings = copy.deepcopy(cached_findings)
+                style_info = copy.deepcopy(cached_style)
+                findings = copy.deepcopy(cached_findings)
             else:
-                self.style_info = detect_font_style(audit_font)
-                self.findings = {}
+                style_info = detect_font_style(audit_font)
+                findings = {}
                 for item in ALL_REPAIR_ITEMS:
-                    self.findings[item.id] = item.detect(audit_font, self.ruler).to_dict()
-                _FONT_AUDIT_CACHE[sha] = (copy.deepcopy(self.style_info), copy.deepcopy(self.findings))
+                    findings[item.id] = item.detect(audit_font, self.ruler).to_dict()
+                _FONT_AUDIT_CACHE[sha] = (copy.deepcopy(style_info), copy.deepcopy(findings))
                 if len(_FONT_AUDIT_CACHE) > _AUDIT_CACHE_LIMIT:
                     _FONT_AUDIT_CACHE.popitem(last=False)
 
+            # 只有新字体完整体检成功后，才替换当前工作区。
+            glyph_count = len(font.getGlyphOrder())
+            self._cancel_verify_timer()
+            self.orig_bytes = raw_bytes
+            self._orig_font = font
+            self._orig_glyph_count = glyph_count
+            self._font_cache = {}
+            self.file_name = file_name
+            self.orig_path = ""
+            self.font_info, self.style_info, self.findings = font_info, style_info, findings
             rec_profile = str(self.style_info.get("recommended", "standard"))
             self.recipe = self._blank_recipe(rec_profile, hint=file_name)
             self._touched_params = {}
@@ -551,23 +576,21 @@ class RepairProject:
         if p.suffix.lower() not in (".ttf", ".otf"):
             raise ValueError("仅支持 .ttf / .otf 字体文件。")
         raw = p.read_bytes()
-        self.load_font_bytes(raw, file_name=p.name)
         with self._lock:
+            self.load_font_bytes(raw, file_name=p.name)
             self.orig_path = str(p.resolve())
-        return self.get_state()
+            return self.get_state()
 
     def load_demo_font(self) -> dict[str, Any]:
         raw = get_demo_font_bytes()
-        with self._lock:
-            self.orig_path = ""
         return self.load_font_bytes(raw, "NekoDemoGothic.ttf")
 
     def set_profile(self, profile: str) -> dict[str, Any]:
         with self._lock:
             if not self.orig_bytes:
                 raise ValueError("请先打开字体文件。")
-            self._push_undo_snapshot()
             prof = "handwriting" if profile == "handwriting" else "standard"
+            self._push_undo_snapshot()
             old_prof = self.recipe.get("profile", "standard")
             self.recipe["profile"] = prof
 
@@ -659,9 +682,59 @@ class RepairProject:
                         "risk": item.risk,
                         "reason": reason,
                         "already_enabled": bool(items_cfg.get(item.id, {}).get("enabled", False)),
-                        "selected": True,
+                        "selected": item.id in ("vm.create", "vm.blank_adv", "pu.v_wire"),
                     })
             return plan
+
+    _effects = ("lg.exclaim", "lg.wave", "lg.ellipsis", "lg.dash", "pu.v_wire", "pu.v_gen", "pu.quote")
+
+    def _effect_scope(self, key, cfg):
+        if key == "lg.exclaim":
+            return {"combos": [c for c in ALL_EXCLAIM_COMBOS if c in cfg.get("combos", [])]}
+        if key in ("pu.v_wire", "pu.v_gen"):
+            chars = cfg.get("only_chars", [])
+            return {"only_chars": [ch for ch in self.ruler["punctuation"] if ch in chars]}
+        return {}
+
+    def favorite_effects(self):
+        """Only known punctuation and effect IDs can leave the current recipe."""
+        with self._lock:
+            items = self.recipe.get("items", {})
+            return {k: self._effect_scope(k, items[k]) for k in self._effects
+                    if items.get(k, {}).get("enabled")}
+
+    def recall_effects(self, effects):
+        with self._lock:
+            if not self.orig_bytes or not isinstance(effects, dict):
+                raise ValueError("请先打开字体并记住常用效果。")
+            patches = {}
+            for key in self._effects:
+                if key not in effects or self.recipe["items"][key].get("enabled"):
+                    continue
+                finding = self.findings[key]
+                if not finding["need_fix"]:
+                    continue
+                cfg = effects[key]
+                scope = self._effect_scope(key, cfg)
+                affected = finding.get("affected_chars", [])
+                if key == "lg.exclaim":
+                    scope["combos"] = [c for c in scope["combos"] if c not in affected]
+                    if not scope["combos"]:
+                        continue
+                if cfg.get("only_chars"):
+                    scope["only_chars"] = [ch for ch in scope["only_chars"] if ch in affected]
+                    if not scope["only_chars"]:
+                        continue
+                if key == "pu.v_gen":
+                    scope["chars"] = {}
+                patches[key] = scope
+            if patches:
+                self._push_undo_snapshot()
+                for key, scope in patches.items():
+                    self.recipe["items"][key].update(scope, enabled=True)
+                self._invalidate_cache(mark_dirty=True)
+                self._run_fast_build_and_schedule_verify_locked()
+            return {**self.get_state(), "applied_effects": len(patches)}
 
     def apply_recommended(self, selected_ids: list[str] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -752,35 +825,30 @@ class RepairProject:
             st["auto_disabled"] = auto_disabled
             return {"ok": True, "auto_disabled": auto_disabled, "state": st}
 
+    def _move_history(self, source, target):
+        target.append({
+            "recipe": copy.deepcopy(self.recipe),
+            "touched": {k: set(v) for k, v in self._touched_params.items()},
+            "dirty": self._dirty_unsaved,
+        })
+        snap = source.pop()
+        self.recipe = snap["recipe"]
+        self._touched_params = snap["touched"]
+        self._invalidate_cache(mark_dirty=self.has_any_enabled())
+        self._run_fast_build_and_schedule_verify_locked(history_move=(source, target, snap))
+        return self.get_state()
+
     def undo(self) -> dict[str, Any]:
         with self._lock:
             if not self._undo_stack or not self.orig_bytes:
                 raise ValueError("没有可撤销的修字操作。")
-            self._redo_stack.append({
-                "recipe": copy.deepcopy(self.recipe),
-                "touched": {k: set(v) for k, v in self._touched_params.items()},
-            })
-            snap = self._undo_stack.pop()
-            self.recipe = snap["recipe"]
-            self._touched_params = snap["touched"]
-            self._invalidate_cache(mark_dirty=self.has_any_enabled())
-            self._run_fast_build_and_schedule_verify_locked()
-            return self.get_state()
+            return self._move_history(self._undo_stack, self._redo_stack)
 
     def redo(self) -> dict[str, Any]:
         with self._lock:
             if not self._redo_stack or not self.orig_bytes:
                 raise ValueError("没有可重做的修字操作。")
-            self._undo_stack.append({
-                "recipe": copy.deepcopy(self.recipe),
-                "touched": {k: set(v) for k, v in self._touched_params.items()},
-            })
-            snap = self._redo_stack.pop()
-            self.recipe = snap["recipe"]
-            self._touched_params = snap["touched"]
-            self._invalidate_cache(mark_dirty=self.has_any_enabled())
-            self._run_fast_build_and_schedule_verify_locked()
-            return self.get_state()
+            return self._move_history(self._redo_stack, self._undo_stack)
 
     def _make_context(self, font: TTFont, prof_override: str | None = None) -> RepairContext:
         prof = prof_override or self.recipe.get("profile", "standard")
@@ -888,6 +956,7 @@ class RepairProject:
         self._cached_ctx = ctx
         if not enabled_items:
             self._verify_status = "passed"
+            self._verified_recipe = self.export_recipe_json()
             verify_res = {
                 "passed": True,
                 "errors": [],
@@ -933,12 +1002,15 @@ class RepairProject:
             )
         self._last_build_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    def _run_fast_build_and_schedule_verify_locked(self) -> None:
+    def _run_fast_build_and_schedule_verify_locked(self, *, history_move=None) -> None:
         try:
             self._run_fast_build_locked()
         except Exception:
-            if self._undo_stack:
-                previous = self._undo_stack.pop()
+            rollback = self._undo_stack if history_move is None else history_move[1]
+            if rollback:
+                if history_move is not None:
+                    history_move[0].append(history_move[2])
+                previous = rollback.pop()
                 self.recipe = previous["recipe"]
                 self._touched_params = previous["touched"]
                 self._dirty_unsaved = previous.get("dirty", self.has_any_enabled())
@@ -958,6 +1030,18 @@ class RepairProject:
         timer.start()
 
     def _run_background_verify(self, target_version: int) -> None:
+        try:
+            self._verify_version(target_version)
+        except Exception as exc:
+            with self._lock:
+                if self._version == target_version and self._verify_status == "running":
+                    self._verify_status = "failed"
+                    self._cached_report["verify"] = {
+                        "passed": False, "status": "failed",
+                        "errors": ["核验中断，请重新检查或恢复上次通过的方案：" + type(exc).__name__],
+                    }
+
+    def _verify_version(self, target_version: int) -> None:
         """P3: 后台线程带版本号运行完整核验，无锁比对后按 CAS 写回状态。"""
         with self._lock:
             if self._version != target_version or self.orig_bytes is None or self._cached_bytes is None:
@@ -999,6 +1083,8 @@ class RepairProject:
             self._cached_verify = verify_res
             self._cached_report = full_report
             self._verify_status = "passed" if verify_res["passed"] else "failed"
+            if verify_res["passed"]:
+                self._verified_recipe = self.export_recipe_json()
             self._last_verify_ms = elapsed_ms
 
     def _ensure_full_verified_locked(self) -> None:
@@ -1037,6 +1123,8 @@ class RepairProject:
         self._cached_verify = verify_res
         self._cached_report = full_report
         self._verify_status = "passed" if verify_res["passed"] else "failed"
+        if verify_res["passed"]:
+            self._verified_recipe = self.export_recipe_json()
         self._last_verify_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     def build_repaired_bytes(self, force: bool = False) -> dict[str, Any]:
@@ -1080,7 +1168,6 @@ class RepairProject:
             data = json.loads(raw_json)
             if not isinstance(data, dict) or data.get("schema") != "nekotype.repair.v1":
                 raise ValueError("不是有效的修字台配方（需 nekotype.repair.v1）。")
-            self._push_undo_snapshot()
             prof = "handwriting" if data.get("profile") == "handwriting" else "standard"
             base = self._blank_recipe(prof, hint=self.file_name)
             if "tolerance" in data:
@@ -1095,6 +1182,8 @@ class RepairProject:
                     missing = [d for d in self._dependencies(key) if not base["items"][d].get("enabled")]
                     if missing:
                         raise ValueError("配方缺少前置项：" + "、".join(missing))
+            self._push_undo_snapshot()
+            self._touched_params = {}
             self.recipe = base
             self._invalidate_cache(mark_dirty=True)
             self._run_fast_build_and_schedule_verify_locked()
@@ -1117,8 +1206,7 @@ class RepairProject:
             solo_cfg_map = copy.deepcopy(self.recipe["items"])
             for k in solo_cfg_map:
                 solo_cfg_map[k]["enabled"] = False
-            target_item = REPAIR_ITEM_MAP[solo_item_id]
-            for dep in target_item.requires:
+            for dep in self._dependencies(solo_item_id):
                 solo_cfg_map.setdefault(dep, {})["enabled"] = True
             solo_cfg_map.setdefault(solo_item_id, {})["enabled"] = True
             enabled_solo = [it for it in ALL_REPAIR_ITEMS if solo_cfg_map.get(it.id, {}).get("enabled", False)]
@@ -1156,6 +1244,8 @@ class RepairProject:
                 "vhal": True,
                 "vkrn": True,
             }
+            if len(text) > 500:
+                raise ValueError("请截取 500 字以内的台词预览")
             orig_bundle = self._get_orig_preview_bundle_locked()
             after_bundle = self._get_after_preview_bundle_locked(solo_item_id=solo_item_id)
 
@@ -1177,7 +1267,36 @@ class RepairProject:
                 self.ruler,
                 highlight_item_id=highlight_item_id,
             )
+            def signatures(layout):
+                return [(row["glyph"], row["d"], row["adv"], row.get("origin"), row.get("yp"))
+                        for row in layout["items"] for _ in row["char"]]
+
+            def changed(left, right):
+                return list(dict.fromkeys(ch for ch, a, b in zip(text, signatures(left), signatures(right)) if a != b))
+
+            basic = {tag: tag == "vert" for tag in ("vert", "liga", "dlig", "salt", "ss01", "vpal", "vhal", "vkrn")}
+            check = {"selected": changed(before_svg, after_svg)}
+            if orig_bundle is after_bundle:
+                check["basic"] = []
+            else:
+                check["basic"] = changed(*[
+                    _layout_preview_svg(bundle, text, direction, basic, self._orig_glyph_count, self.ruler)
+                    for bundle in (orig_bundle, after_bundle)
+                ])
+            upem = orig_bundle.upem
+            abnormal = []
+            for ch in dict.fromkeys(text):
+                glyph = orig_bundle.cmap.get(ord(ch))
+                if glyph and glyph in orig_bundle.vmtx:
+                    adv = orig_bundle.vmtx[glyph][0]
+                    width = orig_bundle.hmtx.get(glyph, (0, 0))[0]
+                    if width >= upem * 0.85 and not upem * 0.85 <= adv <= upem * 1.15:
+                        abnormal.append(ch)
             return {
+                "version": self._version,
+                "check": check,
+                "abnormal": abnormal,
+                "missing": list(dict.fromkeys(c for c in text if not c.isspace() and ord(c) not in orig_bundle.cmap)),
                 "text": text,
                 "direction": direction,
                 "features": feats,
@@ -1213,6 +1332,9 @@ class RepairProject:
 
             return {
                 "loaded": loaded,
+                "export_family": (self._cached_ctx.item_notes.get("nm.rename", {}).get("family")
+                                  if self._cached_ctx else None) or self.font_info.get("family", ""),
+                "combos": ALL_EXCLAIM_COMBOS,
                 "file_name": self.file_name,
                 "orig_path": self.orig_path,
                 "font_info": self.font_info,

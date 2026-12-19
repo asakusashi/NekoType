@@ -22,7 +22,7 @@
       <div class="shell-brand">
         <div class="shell-badge">猫</div>
         <div>
-          <div class="shell-title">野猫字台 <small>NekoType 0.4.1</small></div>
+          <div class="shell-title">野猫字台 <small>NekoType 0.5.0</small></div>
           <div class="shell-sub">拼字台 × 修字台 · 最小侵入字体桌面工具</div>
         </div>
       </div>
@@ -392,7 +392,7 @@
 
         <main id="rep-empty-view" class="rep-empty-view">
           <div class="empty-card">
-            <h1>修字台 · 按需体检与增量修复 OpenType 字体</h1>
+            <h1>普通字体加功能，手写字修竖排</h1>
             <p class="empty-lead">载入字体后，<strong>所有修复项默认关闭</strong>（零修改、逐字节一致）。只追加缺失特性，绝不删除原字体既有的 GSUB/GPOS 规则。</p>
 
             <div class="guide-steps">
@@ -406,15 +406,15 @@
               <div class="guide-step">
                 <span class="step-num">2</span>
                 <div>
-                  <strong>每项透明开关与风险分级</strong>
-                  <p>标清「会改动原字形」的高风险项；支持标准/手写参数切换，且不重置你的手选开关。</p>
+                  <strong>贴一句台词，选择要调整的效果</strong>
+                  <p>先看当前句涉及的字，再看其他可选效果。手写体优先保留自然起伏。</p>
                 </div>
               </div>
               <div class="guide-step">
                 <span class="step-num">3</span>
                 <div>
                   <strong>改动范围硬核验后导出</strong>
-                  <p>实测前后二进制差异与声明范围完全核对，只出真话报告，核验未过拒绝导出。</p>
+                  <p>比较修前与修后，核验通过后另存副本。可用相同台词在 PS 复查。</p>
                 </div>
               </div>
             </div>
@@ -457,6 +457,10 @@
               </div>
             </section>
 
+            <div class="rep-rec-actions" id="favorite-tools">
+              <button id="rep-pin" class="btn btn-secondary btn-sm">记住常用效果</button>
+              <button id="rep-recall" class="btn btn-secondary btn-sm">试用常用效果</button>
+            </div>
             <section id="rep-guide" class="rep-card"></section>
             <button id="rep-diagnose" class="btn btn-secondary btn-sm">生成 AI 求助摘要</button>
             <textarea id="rep-summary" class="hidden" rows="6" readonly></textarea>
@@ -486,10 +490,16 @@
               <div class="rep-preview-toolbar">
                 <div id="rep-presets-row" class="rep-presets-row"></div>
                 <div class="rep-custom-input-row">
-                  <input id="rep-custom-text" type="text" placeholder="输入任意测试台词（如：？！波浪〜〜——……）" />
+                  <input id="rep-custom-text" maxlength="500" type="text" placeholder="输入任意测试台词（如：？！波浪〜〜——……）" />
                   <button id="rep-btn-preview-apply" class="btn btn-secondary btn-sm">更新预览</button>
                 </div>
-                <div class="rep-feats-bar">
+                <div class="rep-custom-input-row">
+                  <button id="rep-basic" class="btn btn-secondary btn-sm">仅基础排版</button>
+                  <button id="rep-extra" class="btn btn-secondary btn-sm">含连字与间距</button>
+                  <button id="rep-rename" class="btn btn-ghost btn-sm">独立命名</button>
+                </div>
+                <div id="rep-sample" class="muted-small" role="status"></div>
+                <div class="rep-feats-bar advanced-only">
                   <span class="muted-small">模拟特性：</span>
                   <label class="toggle-chip"><input class="rep-feat-toggle" data-feat="vert" type="checkbox" checked /><span>vert</span></label>
                   <label class="toggle-chip"><input class="rep-feat-toggle" data-feat="liga" type="checkbox" checked /><span>liga</span></label>

@@ -1,7 +1,7 @@
 /* 野猫修字台前端逻辑（与拼字台完全隔离，统一通过 /api/repair/* 与后端通信）
  * 已完成：
  * - P9 局部 DOM 刷新（保持右侧控件滚动与输入焦点）
- * - B3 简洁核验状态圆点（⏳ 核验中 / ✓ 已通过 / ✗ 有越界）与后台防抖轮询
+ * - B3 简洁核验状态圆点（⏳ 核验中 / ✓ 已通过 / ✗ 核验未通过）与后台防抖轮询
  * - U1 乐观更新开关与并发请求序号淘汰
  * - U2 卡片内联依赖提示条
  * - U3 级联关闭提示条 + 一键撤销；U4 撤销/重做与 ⌘Z/⌘⇧Z
@@ -203,6 +203,12 @@
   }
 
   function onFontLoaded(st) {
+    clearTimeout(typingTimer);
+    lineResult = null;
+    state.soloMode = false;
+    $("rep-chk-solo").checked = false;
+    state.previewText = "「你好，世界。」他说：真的吗？";
+    $("rep-custom-text").value = state.previewText;
     state.selectedId = st?.items?.[0]?.id || null;
     state.detailRenderedId = null;
     state.customTextLocked = false;
@@ -282,12 +288,18 @@
     return 1; // 可选
   }
 
+  let typingTimer;
+  let lineResult = null;
+  let previewSeq = 0;
+  const favoritesKey = "nekotype.guide.effects.v1";
   function renderGuide(st) {
     const hand = st.profile === "handwriting";
     const options = hand ? [
       ["vm.create","无法正常竖排 · 补建字距"],
       ["vm.blank_adv","空格挤在一起"],
       ["vm.vadv","字距忽松忽紧 · 仅修异常"],
+      ["vm.tsb","上下错位 · 试调全字体异常上边距"],
+      ["pu.kana","小假名位置不合适"],
       ["pu.v_wire","标点或线条没转向"],
       ["pu.v_gen","缺少竖排标点形"],
       ["pu.quote","引号位置不合适"]
@@ -307,28 +319,61 @@
     note.textContent = enabled.length ? "已开启：" + enabled.map(it => it.title).join("、") :
       "选一项试修，重复点击取消。修改影响整份副本，原字体不变。";
     guide.appendChild(note);
+    $("favorite-tools").classList.toggle("hidden", hand);
+    $("rep-rename").textContent = st.items.find(i=>i.id==="nm.rename").config.enabled ?
+      "✓ " + st.export_family : "独立命名";
+    const text = state.previewText;
+    const current = lineResult?.text === text && lineResult.version === st.version ? lineResult : null;
+    const other = document.createElement("details");
+    other.innerHTML = "<summary>其他可选效果</summary>";
     let count = 0;
     for (const [id, label] of options) {
       const item = st.items.find(it => it.id === id);
-      if (!item || (!item.config.enabled && !item.finding.need_fix)) continue;
-      count++;
+      const affected = item?.finding.affected_chars || [];
+      const hits = affected.filter(ch => text.includes(ch));
+      const combos = (st.combos || []).filter(c => text.includes(c) && !affected.includes(c)
+        && !Array.from(c).some(ch => current?.missing.includes(ch)));
+      const abnormal = current?.abnormal || [];
+      if (!item || (!item.config.enabled && !item.finding.need_fix && !(id === "vm.vadv" && abnormal.length))) continue;
+      const relevant = {
+        "vm.create": true, "vm.blank_adv": /[ 　]/.test(text), "vm.vadv": abnormal.length,
+        "vm.tsb": false, "pu.quote": /[“”‘’]/.test(text), "lg.dash": /[─—―]{2}/.test(text),
+        "lg.wave": /[〜～~]{2}/.test(text), "lg.ellipsis": text.includes("……"), "lg.exclaim": combos.length
+      }[id] ?? hits.length;
+      const parent = !state.customTextLocked || relevant || item.config.enabled ? guide : other;
+      if (parent === guide) count++;
       const btn = document.createElement("button");
       btn.className = "btn " + (item.config.enabled ? "btn-primary" : "btn-secondary");
       btn.textContent = (item.config.enabled ? "✓ " : "+ ") + label;
-      btn.disabled = state.pendingItems.size > 0;
+      btn.disabled = state.pendingItems.size > 0 || (state.customTextLocked && !current);
       btn.onclick = () => {
         selectItem(id);
         const patch = { enabled: !item.config.enabled };
-        if (id === "vm.vadv" && patch.enabled) patch.mode = "only_abnormal";
+        if (patch.enabled) {
+          const scoped = state.customTextLocked && parent === guide;
+          if (id === "vm.vadv") Object.assign(patch, {mode:"only_abnormal", only_chars:scoped ? abnormal : []});
+          if (id === "vm.tsb") Object.assign(patch, {scope:"abnormal",baseline_mode:"ink_center"});
+          if (id === "pu.v_wire" || id === "pu.v_gen") patch.only_chars = scoped ? hits : [];
+          if (id === "pu.v_gen") patch.chars = Object.fromEntries(affected.map(ch=>[ch,!scoped || hits.includes(ch)]));
+          if (id === "lg.exclaim") patch.combos = scoped && combos.length ? combos : st.combos;
+        }
         toggleOrPatchItem(id, patch, false, {rebuildDetail:true});
       };
-      guide.appendChild(btn);
+      parent.appendChild(btn);
       const info = document.createElement("small");
       info.className = "muted-small";
       info.textContent = item.finding.summary + (id === "pu.v_wire" ? " " + (item.finding.affected_chars || []).join("") : "");
-      guide.appendChild(info);
+      if (state.customTextLocked && parent === guide && !item.config.enabled) {
+        const scope = id === "vm.vadv" ? abnormal : id === "lg.exclaim" ? combos :
+          ["pu.v_wire","pu.v_gen"].includes(id) ? hits : [];
+        if (scope.length) info.textContent = "本句涉及 " + scope.join("、") + " · 仅处理相关字形";
+      }
+      if (item.config.enabled && id === "lg.exclaim") info.textContent = "处理组合 " + item.config.combos.join("、");
+      if (item.config.enabled && item.config.only_chars?.length) info.textContent = "处理范围 " + item.config.only_chars.join("、");
+      parent.appendChild(info);
     }
-    if (!count) guide.appendChild(document.createTextNode("暂未检测到需要处理的项目。若 PS 效果不同，请先核对字体版本与排版设置。"));
+    if (!count) guide.appendChild(document.createTextNode("当前句未发现对应问题。若只是一处歪斜，建议在 PS 局部调整。"));
+    if (other.children.length > 1) guide.appendChild(other);
   }
 
   function renderLeftColumn() {
@@ -539,7 +584,11 @@
       if (seq === state.reqSeq) {
         if (targetItem && prevCfg) targetItem.config = prevCfg;
         renderLeftColumn();
-        setStatus(err.message, true);
+        try {
+          const latest = await api("/api/repair/state");
+          if (seq === state.reqSeq) onStateUpdated(latest, {rebuildDetail:true});
+        } catch { /* 保留最后读到的方案 */ }
+        if (seq === state.reqSeq) setStatus(err.message, true);
       }
     }
   }
@@ -881,6 +930,7 @@
       b.className = "btn btn-secondary btn-sm" + (state.previewText === p.text ? " active" : "");
       b.textContent = p.label;
       b.addEventListener("click", () => {
+        clearTimeout(typingTimer);
         state.customTextLocked = false;
         state.previewText = p.text;
         $("rep-custom-text").value = p.text;
@@ -895,6 +945,7 @@
   }
 
   async function refreshPreview() {
+    const seq = ++previewSeq;
     if (!state.appState?.loaded) return;
     try {
       const data = await postJson("/api/repair/preview", {
@@ -904,10 +955,18 @@
         highlight_item_id: state.selectedId,
         solo_item_id: state.soloMode ? state.selectedId : null,
       });
+      if (seq !== previewSeq || data.version !== state.appState.version) return;
+      lineResult = data;
+      renderGuide(state.appState);
+      const changed = chars => chars.length ? chars.join(" ") : "无变化";
+      $("rep-sample").textContent = (data.missing.length ? "缺字 " + data.missing.join("") + "，请先到拼字台。 " : "") +
+        (data.abnormal.length ? "字距待查 " + data.abnormal.join("") + "。 " : "") +
+        "基础排版 " + changed(data.check.basic) + "　当前模拟 " + changed(data.check.selected);
       renderSvgPane($("rep-svg-before"), data.before);
       renderSvgPane($("rep-svg-after"), data.after);
     } catch (err) {
       setStatus(err.message, true);
+      if (seq !== previewSeq) return;
       const errHtml = `<div class="muted-empty">预览加载失败：${escapeHtml(err.message)}</div>`;
       $("rep-svg-before").innerHTML = errHtml;
       $("rep-svg-after").innerHTML = errHtml;
@@ -969,7 +1028,7 @@
       const sw = isHl ? 18 : (isNewOrFeat ? 12 : 6);
       const fill = isNewOrFeat ? "#144d19" : (isHl ? "#92400e" : "#1f1c18");
       const boxFill = isHl ? "rgba(217, 119, 6, 0.08)" : "none";
-      const originY = it.oy + vertOrigin - (it.yp || 0);
+      const originY = it.oy + (it.origin ?? vertOrigin) - (it.yp || 0);
       const fallback = (!it.d && it.char && it.char.trim())
         ? `<text x="${it.box_w * 0.5}" y="${it.oy + it.adv * 0.66}" text-anchor="middle" font-size="${Math.round(upem * 0.52)}" fill="#b5ab99">${escapeHtml(it.char)}</text>` : "";
       return `
@@ -1003,7 +1062,7 @@
       const ms = st.last_verify_ms ? ` (${st.last_verify_ms}ms)` : "";
       dotHtml = `<span class="rep-verify-dot passed">✓ 已通过${ms}</span>`;
     } else {
-      dotHtml = '<span class="rep-verify-dot failed">✗ 有越界</span>';
+      dotHtml = '<span class="rep-verify-dot failed">✗ 核验未通过</span>';
     }
 
     strip.innerHTML = `
@@ -1012,6 +1071,20 @@
       <button id="rep-btn-show-report" class="btn btn-ghost btn-sm">查看详细报告</button>
     `;
     $("rep-btn-show-report").addEventListener("click", openReportModal);
+    if (vStatus === "failed") {
+      for (const [name, endpoint] of [["恢复上次通过的方案","restore-verified"],["重新检查","build"]]) {
+        const button = document.createElement("button");
+        button.className = "btn btn-secondary btn-sm";
+        button.textContent = name;
+        button.onclick = async () => {
+          try {
+            await postJson("/api/repair/" + endpoint, {force:true});
+            onStateUpdated(await api("/api/repair/state"), {rebuildDetail:true});
+          } catch (err) { setStatus(err.message,true); }
+        };
+        strip.appendChild(button);
+      }
+    }
 
     const exportBtn = $("rep-btn-export-font");
     exportBtn.disabled = vStatus === "failed";
@@ -1135,7 +1208,7 @@
       const latest = await api("/api/repair/state");
       onStateUpdated(latest, { refreshPrev: false });
       showExportSuccess(dlName, "", true);
-      setStatus(`✓ 已下载修整字体：${dlName}`);
+      setStatus(`已请求浏览器下载，未确认落盘：${dlName}`);
     } catch (err) {
       setStatus(`导出失败：${err.message}`, true);
     }
@@ -1148,6 +1221,18 @@
         ? `<div>已触发浏览器下载修整字体：<strong>${escapeHtml(fontPathOrName)}</strong>（已通过改动范围核验与 SFNT 校验和检查）。</div>`
         : `<div>已保存修整字体到：<code>${escapeHtml(fontPathOrName)}</code></div>` +
           (recipePath ? `<div class="muted-small" style="margin-top:4px;">配套修字配方：<code>${escapeHtml(recipePath)}</code></div>` : "");
+    }
+    if (sum) {
+      const guide = document.createElement("p");
+      guide.textContent = (!isBrowser && !recipePath ? "字体已保存，配方未保存，请单独导出配方。 " : "") +
+        "PS 尚未确认。请用副本选择「" + state.appState.export_family +
+        "」，保持字号、行距和方向一致，比较下面的台词。";
+      const sample = document.createElement("input");
+      sample.readOnly = true;
+      sample.style.width = "100%";
+      sample.value = state.previewText;
+      sample.onclick = () => sample.select();
+      sum.append(guide, sample);
     }
     const revBtn = $("btn-reveal-exported");
     if (revBtn) {
@@ -1229,6 +1314,45 @@
       $("rep-autosave-banner").classList.add("hidden");
     });
 
+    function guidedAction(fn) {
+      return async () => {
+        try { await fn(); }
+        catch (err) { setStatus("未完成：" + err.message, true); }
+      };
+    }
+    $("rep-pin").onclick = guidedAction(async () => {
+      const bridge = window.pywebview?.api;
+      const effects = bridge?.repair_favorites ? await bridge.repair_favorites(true) :
+        (await postJson("/api/repair/favorites", {})).effects;
+      const count = Object.keys(effects).length;
+      if (!count) return setStatus("请先选择至少一种常用效果");
+      if (!bridge?.repair_favorites) localStorage.setItem(favoritesKey, JSON.stringify(effects));
+      setStatus("已记住 " + count + " 种效果及标点范围，不保存台词与字体");
+    });
+    $("rep-recall").onclick = guidedAction(async () => {
+      const bridge = window.pywebview?.api;
+      const effects = bridge?.repair_favorites ? await bridge.repair_favorites(false) :
+        JSON.parse(localStorage.getItem(favoritesKey) || "{}");
+      const st = await postJson("/api/repair/recall", {effects});
+      if (!st.applied_effects) return setStatus("没有需要补加的常用效果");
+      onStateUpdated(st, {rebuildDetail:true});
+      setStatus("已按当前字体试用 " + st.applied_effects + " 项，可整体撤销。");
+    });
+    $("rep-rename").onclick = () => {
+      const item = state.appState.items.find(i=>i.id==="nm.rename");
+      toggleOrPatchItem(item.id,{enabled:!item.config.enabled,drop_ja:false});
+    };
+    function features(extra) {
+      document.querySelectorAll(".rep-feat-toggle").forEach(el => {
+        const key = el.dataset.feat;
+        el.checked = key === "vert" || (extra && key !== "salt");
+        state.previewFeatures[key] = el.checked;
+      });
+      state.previewFeatures.ss01 = false;
+      refreshPreview();
+    }
+    $("rep-basic").onclick = () => features(false);
+    $("rep-extra").onclick = () => features(true);
     $("rep-mode").onclick = () => {
       const guided = $("rep-workspace-view").classList.toggle("guided");
       $("rep-mode").textContent = guided ? "高级选项" : "返回简易模式";
@@ -1236,8 +1360,10 @@
     $("rep-diagnose").onclick = () => {
       const st = state.appState;
       const el = $("rep-summary");
-      el.value = JSON.stringify({app:"NekoType 0.4.1",format:st.font_info.font_format,
+      el.value = JSON.stringify({app:"NekoType 0.5.0",format:st.font_info.font_format,
         profile:st.profile, verification:st.verify_status,
+        direction:state.direction, counts:st.report?.counts, sampleChanges:lineResult?.check?.selected?.length,
+        missingCount:lineResult?.missing?.length, stage:st.verify_status==="failed" ? "verify" : "preview",
         enabled:st.items.filter(i=>i.config.enabled).map(i=>i.id),
         findings:st.items.filter(i=>i.finding.need_fix).map(i=>[i.id,i.finding.count])}) +
         "\n请区分字体、字符及 PS 设置问题，给最小修复和撤销方法。";
@@ -1338,19 +1464,27 @@
       $("rep-dir-vert").classList.remove("active");
       refreshPreview();
     });
-    $("rep-btn-preview-apply").addEventListener("click", () => {
+    function applyText() {
+      clearTimeout(typingTimer);
       state.customTextLocked = true;
       state.previewText = $("rep-custom-text").value || "「你好，世界。」";
       renderPresetsBar();
       refreshPreview();
+    }
+    $("rep-btn-preview-apply").addEventListener("click", applyText);
+    $("rep-custom-text").addEventListener("input", (e) => {
+      clearTimeout(typingTimer);
+      previewSeq++;
+      lineResult = null;
+      state.customTextLocked = true;
+      state.previewText = e.target.value;
+      renderGuide(state.appState);
+      if (!e.isComposing) typingTimer = setTimeout(applyText, 320);
     });
     $("rep-custom-text").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
-        state.customTextLocked = true;
-        state.previewText = $("rep-custom-text").value || "「你好，世界。」";
-        renderPresetsBar();
-        refreshPreview();
+        applyText();
       }
     });
 

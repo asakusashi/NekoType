@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -130,6 +131,19 @@ def _first_path(result: Any) -> str | None:
     return str(result)
 
 
+def _write_checked(path: Path, data: bytes) -> None:
+    """Verify the complete temporary copy before replacing a chosen destination."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fh:
+        temporary = Path(fh.name)
+    try:
+        temporary.write_bytes(data)
+        if temporary.read_bytes() != data:
+            raise OSError("文件读回不一致")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 class DesktopBridge:
     """挂接到 window.pywebview.api 的原生能力桥（双台方法各自隔离）。"""
 
@@ -143,6 +157,16 @@ class DesktopBridge:
         self._repair = repair_project
         self._wv = webview_mod
         self.window: Any = None
+
+    def repair_favorites(self, save=False):
+        path = Path.home() / ".nekotype" / "effects.json"
+        if save:
+            effects = self._repair.favorite_effects()
+            if effects:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_checked(path, json.dumps(effects).encode("utf-8"))
+            return effects
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
     def ping(self) -> dict[str, Any]:
         return {"desktop": True, "platform": platform.system(), "version": APP_VERSION}
@@ -303,15 +327,15 @@ class DesktopBridge:
 
     def repair_save_font(self, include_recipe: bool = True) -> dict[str, Any]:
         try:
-            data, default_name, report = self._repair.export_font_bytes()
+            data, default_name, report, recipe, version, source = self._repair.export_snapshot()
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-        init_dir = str(Path(self._repair.orig_path).parent) if self._repair.orig_path else str(Path.home() / "Desktop")
+        init_dir = str(Path(source).parent) if source else str(Path.home() / "Desktop")
         if not Path(init_dir).is_dir() or not os.access(init_dir, os.W_OK):
             init_dir = str(Path.home() / "Desktop")
 
-        ext = "otf" if self._repair.font_info.get("font_format") == "otf" else "ttf"
+        ext = "otf" if default_name.lower().endswith(".otf") else "ttf"
         filter_label = "OpenType 字体 (*.otf)" if ext == "otf" else "TrueType 字体 (*.ttf)"
         res = self.window.create_file_dialog(
             _dialog_type(self._wv, "save"),
@@ -327,7 +351,7 @@ class DesktopBridge:
         if out_path.suffix.lower() != f".{ext}":
             out_path = out_path.with_suffix(f".{ext}")
 
-        if self._repair.orig_path and out_path.resolve() == Path(self._repair.orig_path).resolve():
+        if source and out_path.resolve() == Path(source).resolve():
             return {
                 "ok": False,
                 "cancelled": False,
@@ -336,7 +360,7 @@ class DesktopBridge:
 
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(data)
+            _write_checked(out_path, data)
             if not out_path.is_file() or out_path.stat().st_size != len(data):
                 return {"ok": False, "cancelled": False, "error": f"文件写入校验失败：{out_path}"}
         except OSError as exc:
@@ -345,14 +369,14 @@ class DesktopBridge:
         recipe_path_str = ""
         if include_recipe:
             try:
-                rjson = self._repair.export_recipe_json()
+                rjson = recipe
                 rpath = out_path.with_suffix(".nekorepair.json")
-                rpath.write_text(rjson, encoding="utf-8")
+                _write_checked(rpath, rjson.encode("utf-8"))
                 recipe_path_str = str(rpath)
             except OSError:
                 recipe_path_str = ""
 
-        self._repair.mark_exported()
+        self._repair.mark_exported(version)
         return {
             "ok": True,
             "cancelled": False,

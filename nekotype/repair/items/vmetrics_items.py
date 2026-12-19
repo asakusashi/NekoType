@@ -268,6 +268,10 @@ class VmVadvItem(RepairItem):
                     out[gn] = upem
                 elif old_adv > hi_outlier:
                     out[gn] = upem
+        if cfg.get("only_chars"):
+            cmap = font.getBestCmap() or {}
+            wanted = {cmap.get(ord(ch)) for ch in cfg["only_chars"] if len(ch) == 1}
+            return {key: val for key, val in out.items() if key in wanted}
         return out
 
     def detect(self, font: TTFont, ruler: dict[str, Any]) -> Finding:
